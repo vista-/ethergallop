@@ -1,0 +1,5 @@
+# Required for LLDP raw-frame RX/TX
+CONFIG_ESP_NETIF_L2_TAP=y
+
+# Required for RA detection / DHCPv6 -- confirm still default-on for your IDF version
+CONFIG_LWIP_IPV6=y

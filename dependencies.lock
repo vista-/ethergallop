@@ -1,0 +1,24 @@
+dependencies:
+  espressif/ip101:
+    component_hash: ca74de570dda7c2e79ce501b935638b2957fd9ac42424ed30d854f1962970471
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=6.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32
+    - esp32p4
+    - esp32s31
+    version: 1.1.0
+  idf:
+    source:
+      type: idf
+    version: 6.1.0
+direct_dependencies:
+- espressif/ip101
+manifest_hash: c3251527c3a53d57d9c34e7968ae4ad97a6401c0e167f2736a8a12295c66f248
+target: esp32p4
+version: 3.0.0
