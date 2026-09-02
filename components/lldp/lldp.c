@@ -8,6 +8,7 @@
 #include "esp_eth.h"
 #include "lwip/prot/ethernet.h"
 #include "esp_vfs_l2tap.h"
+#include "connect.h"
 #include "lldp.h"
 
 static const char *TAG = "lldp";
@@ -192,6 +193,29 @@ static void lldp_tx_task(void *arg)
 /* ============================================================
  * Public API
  * ============================================================ */
+static TaskHandle_t s_rx_task = NULL;
+static TaskHandle_t s_tx_task = NULL;
+
+static void connect_event_handler(connect_event_t event, void *ctx)
+{
+    // LLDP is link-layer only -- it doesn't need or wait for IP
+    // addressing, so GOT_IP is deliberately not handled here.
+    switch (event) {
+        case CONNECT_EVENT_LINK_UP:
+            ESP_LOGI(TAG, "Link up -- resuming LLDP");
+            if (s_rx_task) vTaskResume(s_rx_task);
+            if (s_tx_task) vTaskResume(s_tx_task);
+            break;
+        case CONNECT_EVENT_LINK_DOWN:
+            ESP_LOGI(TAG, "Link down -- pausing LLDP");
+            if (s_rx_task) vTaskSuspend(s_rx_task);
+            if (s_tx_task) vTaskSuspend(s_tx_task);
+            break;
+        default:
+            break;
+    }
+}
+
 void lldp_start(esp_eth_handle_t eth_handle)
 {
     ESP_ERROR_CHECK(esp_vfs_l2tap_intf_register(NULL)); // default path /dev/net/tap
@@ -199,6 +223,14 @@ void lldp_start(esp_eth_handle_t eth_handle)
     bool enable = true;
     ESP_ERROR_CHECK(esp_eth_ioctl(eth_handle, ETH_CMD_S_ALL_MULTICAST, &enable));
 
-    xTaskCreate(lldp_rx_task, "lldp_rx", 4096, NULL, 5, NULL);
-    xTaskCreate(lldp_tx_task, "lldp_tx", 4096, (void *)eth_handle, 5, NULL);
+    // Created suspended -- both tasks are resumed on LINK_UP below.
+    // Suspending happens here, before connect_register_event_cb(),
+    // so there's no race against a replayed LINK_UP resuming a task
+    // that isn't actually suspended yet.
+    xTaskCreate(lldp_rx_task, "lldp_rx", 4096, NULL, 5, &s_rx_task);
+    xTaskCreate(lldp_tx_task, "lldp_tx", 4096, (void *)eth_handle, 5, &s_tx_task);
+    vTaskSuspend(s_rx_task);
+    vTaskSuspend(s_tx_task);
+
+    connect_register_event_cb(connect_event_handler, NULL);
 }

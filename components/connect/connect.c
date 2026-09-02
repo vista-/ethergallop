@@ -10,11 +10,52 @@
 #include "esp_random.h"
 #include "lwip/sockets.h"
 #include "lwip/icmp6.h"
+#include "lwip/prot/icmp6.h" // ICMP6_TYPE_RA and other ICMPv6 type constants
 #include "connect.h"
 
 static const char *TAG = "connect";
 static EventGroupHandle_t s_evt;
 #define BIT_GOT_IP BIT0
+
+/* ============================================================
+ * Link/IP event pub-sub
+ * ============================================================ */
+#define MAX_CONNECT_CBS 4
+typedef struct {
+    connect_event_cb_t cb;
+    void *ctx;
+    bool used;
+} cb_slot_t;
+
+static cb_slot_t s_cbs[MAX_CONNECT_CBS];
+static bool s_link_up = false;
+static bool s_have_ip = false;
+static TaskHandle_t s_ra_task = NULL;
+
+static void dispatch_event(connect_event_t event)
+{
+    for (int i = 0; i < MAX_CONNECT_CBS; i++) {
+        if (s_cbs[i].used) s_cbs[i].cb(event, s_cbs[i].ctx);
+    }
+}
+
+esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx)
+{
+    for (int i = 0; i < MAX_CONNECT_CBS; i++) {
+        if (!s_cbs[i].used) {
+            s_cbs[i].cb = cb;
+            s_cbs[i].ctx = ctx;
+            s_cbs[i].used = true;
+            // Replay current state so a late-registering subscriber
+            // doesn't miss a transition that already happened.
+            if (s_link_up) cb(CONNECT_EVENT_LINK_UP, ctx);
+            if (s_have_ip) cb(CONNECT_EVENT_GOT_IP, ctx);
+            return ESP_OK;
+        }
+    }
+    ESP_LOGE(TAG, "connect_register_event_cb: registry full (max %d)", MAX_CONNECT_CBS);
+    return ESP_ERR_NO_MEM;
+}
 
 /* ============================================================
  * Link + DHCPv4 lease logging
@@ -30,8 +71,15 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         ESP_LOGI(TAG, "Link UP: %s Mbps, %s duplex",
                  speed == ETH_SPEED_100M ? "100" : "10",
                  duplex == ETH_DUPLEX_FULL ? "Full" : "Half");
+        s_link_up = true;
+        if (s_ra_task) vTaskResume(s_ra_task);
+        dispatch_event(CONNECT_EVENT_LINK_UP);
     } else if (id == ETHERNET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "Link DOWN");
+        s_link_up = false;
+        s_have_ip = false; // addressing is no longer considered valid once the link drops
+        if (s_ra_task) vTaskSuspend(s_ra_task);
+        dispatch_event(CONNECT_EVENT_LINK_DOWN);
     }
 }
 
@@ -48,7 +96,9 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
          * (needs lwip/dhcp.h + LWIP_DHCP=1); inspect that struct
          * directly for your IDF/lwIP version rather than assuming
          * field names. */
+        s_have_ip = true;
         xEventGroupSetBits(s_evt, BIT_GOT_IP);
+        dispatch_event(CONNECT_EVENT_GOT_IP);
     }
 }
 
@@ -187,7 +237,6 @@ static void dhcp6_solicit_rapid_commit(const uint8_t *mac)
 /* ============================================================
  * IPv6 Router Advertisement detection
  * ============================================================ */
-#define ICMP6_ND_ROUTER_ADVERT 0x86
 #define ND_RA_FLAG_M 0x80
 #define ND_RA_FLAG_O 0x40
 
@@ -211,7 +260,7 @@ static void ra_task(void *arg)
         if (n < 8) continue;
 
         uint8_t type = buf[0];
-        if (type != ICMP6_ND_ROUTER_ADVERT) continue;
+        if (type != ICMP6_TYPE_RA) continue; // manual filter -- see caveat in chat
         uint8_t flags = buf[5];
         bool m_bit = flags & ND_RA_FLAG_M;
         bool o_bit = flags & ND_RA_FLAG_O;
@@ -240,10 +289,16 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
     ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler, NULL));
 
+    // Create suspended so there's no window where it could run before
+    // link is actually up -- resumed by eth_event_handler above once
+    // ETHERNET_EVENT_CONNECTED fires. Handlers are registered before
+    // esp_eth_start() below so that event can't be missed.
+    xTaskCreate(ra_task, "ra", 4096, (void *)eth_handle, 5, &s_ra_task);
+    vTaskSuspend(s_ra_task);
+
     esp_err_t err = esp_eth_start(eth_handle);
     if (err != ESP_OK) return err;
 
-    xTaskCreate(ra_task, "ra", 4096, (void *)eth_handle, 5, NULL);
     return ESP_OK;
 }
 

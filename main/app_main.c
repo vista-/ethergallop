@@ -1,10 +1,7 @@
-#include "esp_log.h"
 #include "board_eth_init.h"
 #include "connect.h"
 #include "lldp.h"
 #include "netdiag.h"
-
-static const char *TAG = "app_main";
 
 void app_main(void)
 {
@@ -12,12 +9,11 @@ void app_main(void)
 
     ESP_ERROR_CHECK(connect_start(eth_handle));
 
-    ESP_LOGI(TAG, "Waiting for DHCPv4 lease...");
-    if (connect_wait_for_ip(pdMS_TO_TICKS(10000)) != ESP_OK) {
-        ESP_LOGW(TAG, "No DHCPv4 lease after 10s -- continuing anyway");
-    }
-
+    // LLDP is link-layer only -- doesn't wait for or need IP, so it
+    // starts right away rather than after a lease is obtained.
     lldp_start(eth_handle);
 
-    netdiag_run();
+    // Event-driven: runs its first pass once GOT_IP fires, and again
+    // on every subsequent lease after a link flap. Doesn't block.
+    netdiag_start();
 }

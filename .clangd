@@ -1,2 +1,6 @@
 CompileFlags:
     Remove: [-f*, -m*]
+    BuiltinHeaders: QueryDriver
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: None
