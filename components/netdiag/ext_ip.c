@@ -1,3 +1,4 @@
+#include <string.h>
 #include "esp_http_client.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -80,7 +81,7 @@ int http_get(const char* host, int port, void* buffer, size_t buffer_size, size_
     return err;
 }
 
-void get_ext_ip(void) {
+void get_ext_ip(netdiag_ext_ip_result_t *out) {
     char ipv4_address[256];
     char ipv6_address[256];
 
@@ -89,17 +90,28 @@ void get_ext_ip(void) {
 
     int status = 0;
     size_t len = 0;
+    bool ipv4_ok, ipv6_ok;
 
     status = http_get(EXTERNAL_API_IPV4, 80, (void*)ipv4_address, sizeof(ipv4_address), &len);
-    if (status == ESP_OK) {
+    ipv4_ok = (status == ESP_OK);
+    if (ipv4_ok) {
         ESP_LOGI(TAG, "External IPv4 address: %s", ipv4_address);
     } else {
         ESP_LOGW(TAG, "error getting IPv4 address: %s", esp_err_to_name(status));
     }
     status = http_get(EXTERNAL_API_IPV6, 80, (void*)ipv6_address, sizeof(ipv6_address), &len);
-    if (status == ESP_OK) {
+    ipv6_ok = (status == ESP_OK);
+    if (ipv6_ok) {
         ESP_LOGI(TAG, "External IPv6 address: %s", ipv6_address);
     } else {
         ESP_LOGW(TAG, "error getting IPv6 address: %s", esp_err_to_name(status));
+    }
+
+    if (out) {
+        *out = (netdiag_ext_ip_result_t){ .ran = true, .ipv4_ok = ipv4_ok, .ipv6_ok = ipv6_ok };
+        // report buffers are fixed-size for BLE transport -- truncate rather
+        // than overflow if a response is ever longer than expected
+        strlcpy(out->ipv4, ipv4_address, sizeof(out->ipv4));
+        strlcpy(out->ipv6, ipv6_address, sizeof(out->ipv6));
     }
 }

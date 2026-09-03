@@ -70,7 +70,7 @@ static bool match_binding_response(const uint8_t *buf, int len,
     return false; // unrelated datagram
 }
 
-void stun_udp_loss_probe(void)
+void stun_udp_loss_probe(netdiag_stun_result_t *out)
 {
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM };
     struct addrinfo *res;
@@ -201,6 +201,21 @@ void stun_udp_loss_probe(void)
                  rtt_min, rtt_avg, rtt_max, jitter);
     } else {
         ESP_LOGW(TAG, "STUN probe: no replies received at all");
+    }
+
+    if (out) {
+        *out = (netdiag_stun_result_t){
+            .ran = true,
+            .sent = sent,
+            .received = received,
+            .out_of_order = out_of_order,
+            .loss_pct = (float)loss_pct,
+            .ooo_pct = (float)ooo_pct,
+            .rtt_min_ms = (float)rtt_min,
+            .rtt_avg_ms = (float)rtt_avg,
+            .rtt_max_ms = (float)rtt_max,
+            .jitter_ms = (float)jitter,
+        };
     }
 
     free(probes); free(arrived); free(rtt_samples);

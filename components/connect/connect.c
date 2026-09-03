@@ -8,6 +8,7 @@
 #include "esp_netif.h"
 #include "esp_eth.h"
 #include "esp_random.h"
+#include "esp_pm.h"
 #include "lwip/sockets.h"
 #include "lwip/icmp6.h"
 #include "lwip/prot/icmp6.h" // ICMP6_TYPE_RA and other ICMPv6 type constants
@@ -31,6 +32,23 @@ static cb_slot_t s_cbs[MAX_CONNECT_CBS];
 static bool s_link_up = false;
 static bool s_have_ip = false;
 static TaskHandle_t s_ra_task = NULL;
+
+/* ============================================================
+ * Power save on link down / wake on link detect
+ *
+ * ESP_PM_NO_LIGHT_SLEEP is held while the cable is plugged in (so
+ * ping/TCP/STUN timing isn't skewed by sleep latency) and released
+ * on link down, letting FreeRTOS tickless idle drop into automatic
+ * light sleep. No PHY interrupt line is wired on this board (see
+ * board_eth_init.c), so "wake on link detect" rides on the esp_eth
+ * driver's existing periodic PHY poll -- that poll is itself a
+ * FreeRTOS/esp_timer timer, and timers are an automatic-light-sleep
+ * wakeup source, so the device still wakes up to check the PHY and
+ * only goes back to sleep if the link is still down. Same mechanism
+ * means any other esp_timer/FreeRTOS timer (e.g. a future BLE
+ * advertising interval on S3) keeps firing through sleep too.
+ * ============================================================ */
+static esp_pm_lock_handle_t s_pm_lock;
 
 static void dispatch_event(connect_event_t event)
 {
@@ -73,12 +91,14 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
                  duplex == ETH_DUPLEX_FULL ? "Full" : "Half");
         s_link_up = true;
         if (s_ra_task) vTaskResume(s_ra_task);
+        esp_pm_lock_acquire(s_pm_lock);
         dispatch_event(CONNECT_EVENT_LINK_UP);
     } else if (id == ETHERNET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "Link DOWN");
         s_link_up = false;
         s_have_ip = false; // addressing is no longer considered valid once the link drops
         if (s_ra_task) vTaskSuspend(s_ra_task);
+        esp_pm_lock_release(s_pm_lock);
         dispatch_event(CONNECT_EVENT_LINK_DOWN);
     }
 }
@@ -285,6 +305,16 @@ static void ra_task(void *arg)
 esp_err_t connect_start(esp_eth_handle_t eth_handle)
 {
     s_evt = xEventGroupCreate();
+
+    // Fixed frequency (no DFS) -- just lets tickless idle enter
+    // automatic light sleep whenever nothing holds the lock below.
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .min_freq_mhz = CONFIG_XTAL_FREQ,
+        .light_sleep_enable = true,
+    };
+    ESP_ERROR_CHECK(esp_pm_configure(&pm_cfg));
+    ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "eth_link", &s_pm_lock));
 
     ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler, NULL));

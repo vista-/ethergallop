@@ -16,6 +16,7 @@ typedef struct {
     double *rtt_samples;
     int sample_count;
     int max_samples;
+    netdiag_ping_result_t *out; // NULL if caller doesn't want it recorded
 } ping_ctx_t;
 
 static void on_ping_success(esp_ping_handle_t hdl, void *args)
@@ -73,12 +74,25 @@ static void on_ping_end(esp_ping_handle_t hdl, void *args)
         ESP_LOGW(TAG, "Ping %s: no replies received", ctx->label);
     }
 
+    if (ctx->out) {
+        *ctx->out = (netdiag_ping_result_t){
+            .ran = true,
+            .sent = transmitted,
+            .received = received,
+            .loss_pct = (float)loss_pct,
+            .rtt_min_ms = (float)rtt_min,
+            .rtt_avg_ms = (float)rtt_avg,
+            .rtt_max_ms = (float)rtt_max,
+            .jitter_ms = (float)jitter,
+        };
+    }
+
     free(ctx->rtt_samples);
     free(ctx);
     esp_ping_delete_session(hdl); // wasn't cleaned up before -- sessions would've leaked
 }
 
-static void ping_target(const char *label, ip_addr_t target)
+static void ping_target(const char *label, ip_addr_t target, netdiag_ping_result_t *out)
 {
     ESP_LOGI(TAG, "Pinging %s...", label);
     esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
@@ -90,6 +104,7 @@ static void ping_target(const char *label, ip_addr_t target)
     ctx->label = label;
     ctx->max_samples = cfg.count;
     ctx->rtt_samples = calloc(cfg.count, sizeof(double));
+    ctx->out = out;
 
     esp_ping_callbacks_t cbs = {
         .cb_args = ctx,
@@ -102,7 +117,7 @@ static void ping_target(const char *label, ip_addr_t target)
     esp_ping_start(ping);
 }
 
-void ping_host(const char *host)
+void ping_host(const char *host, netdiag_ping_result_t *out)
 {
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_RAW };
     struct addrinfo *res;
@@ -116,5 +131,5 @@ void ping_host(const char *host)
     target.type = IPADDR_TYPE_V4;
     freeaddrinfo(res);
 
-    ping_target(host, target);
+    ping_target(host, target, out);
 }
