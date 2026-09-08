@@ -13,24 +13,21 @@
 #include "lwip/prot/ethernet.h"
 #include "esp_vfs_l2tap.h"
 #include "rfc2544_engine.h"
+#include "rfc2544_proto.h"
+#include "oam.h"
+#include "oam_proto.h"
+
 
 static const char *TAG = "rfc2544/engine";
-
-// IEEE 802 "Local Experimental Ethertype 1" -- reserved exactly for
-// this kind of ad-hoc private-protocol use, won't collide with real
-// traffic on the wire.
-#define RFC2544_ETHERTYPE 0x88B5
 
 static const uint8_t BCAST_MAC[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
 _Static_assert(sizeof(struct eth_hdr) == 14, "unexpected eth_hdr layout");
 
-typedef struct {
-    uint32_t run_id;
-    uint32_t seq;
-} __attribute__((packed)) rfc2544_frame_hdr_t;
+static int s_fd_tx = -1;
+static int s_fd_rx = -1;
+static int s_fd_oam_rx = -1;
 
-static int s_fd_tx = -1, s_fd_rx = -1;
 static uint8_t s_our_mac[6];
 
 // Current-trial state for the RX collector task. s_cur_slots is set
@@ -54,48 +51,162 @@ static slot_t *volatile s_cur_slots;
 static void rx_task(void *arg)
 {
     uint8_t buf[1600];
+
     for (;;) {
-        int n = read(s_fd_rx, buf, sizeof(buf));
-        if (n < (int)(sizeof(struct eth_hdr) + sizeof(rfc2544_frame_hdr_t))) {
-            continue;
+        bool did_work = false;
+
+        /*
+         * OAM RX
+         */
+        int n = read(s_fd_oam_rx, buf, sizeof(buf));
+
+        if (n > 0) {
+            did_work = true;
+
+            if (n >= (int)sizeof(struct eth_hdr)) {
+                rfc2544_oam_handle_rx(buf, n);
+            }
         }
 
-        rfc2544_frame_hdr_t hdr;
-        memcpy(&hdr, buf + sizeof(struct eth_hdr), sizeof(hdr));
+        /*
+         * RFC2544 RX
+         */
+        n = read(s_fd_rx, buf, sizeof(buf));
 
-        slot_t *slots = s_cur_slots; // snapshot once -- avoids TOCTOU if a trial ends mid-read
-        if (!slots || hdr.run_id != s_cur_run_id || hdr.seq >= s_cur_count) {
-            continue; // stale/foreign frame, or no trial currently in progress
+        if (n > 0) {
+            did_work = true;
+
+            if (n >= (int)(
+                    sizeof(struct eth_hdr) +
+                    sizeof(rfc2544_test_frame_hdr_t))) {
+
+                const rfc2544_test_frame_hdr_t *hdr =
+                    (const rfc2544_test_frame_hdr_t *)(
+                        buf + sizeof(struct eth_hdr));
+
+                slot_t *slots = s_cur_slots;
+
+                if (slots &&
+                    hdr->run_id == s_cur_run_id &&
+                    hdr->seq < s_cur_count) {
+
+                    int64_t now = esp_timer_get_time();
+
+                    slots[hdr->seq].rtt_ms =
+                        (float)((now -
+                                 slots[hdr->seq].tx_time_us) /
+                                1000.0);
+
+                    slots[hdr->seq].received = true;
+                }
+            }
         }
 
-        int64_t now = esp_timer_get_time();
-        slots[hdr.seq].rtt_ms = (float)((now - slots[hdr.seq].tx_time_us) / 1000.0);
-        slots[hdr.seq].received = true;
+        /*
+         * Both descriptors are non-blocking. Don't spin at 100% CPU
+         * when neither has a frame.
+         */
+        if (!did_work) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
     }
 }
 
 esp_err_t rfc2544_engine_start(esp_eth_handle_t eth_handle)
 {
-    ESP_ERROR_CHECK(esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, s_our_mac));
+    ESP_ERROR_CHECK(
+        esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, s_our_mac));
 
-    s_fd_rx = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
+    /*
+     * RFC2544 RX
+     */
+    s_fd_rx = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR | O_NONBLOCK);
     if (s_fd_rx < 0) {
-        ESP_LOGE(TAG, "L2TAP open (RX) failed: %s", strerror(errno));
+        ESP_LOGE(TAG, "L2TAP open (RFC2544 RX) failed: %s",
+                 strerror(errno));
         return ESP_FAIL;
     }
-    ioctl(s_fd_rx, L2TAP_S_INTF_DEVICE, "ETH_DEF");
-    uint16_t ethertype_filter = RFC2544_ETHERTYPE;
-    ioctl(s_fd_rx, L2TAP_S_RCV_FILTER, &ethertype_filter);
 
+    if (ioctl(s_fd_rx, L2TAP_S_INTF_DEVICE, "ETH_DEF") < 0) {
+        ESP_LOGE(TAG, "L2TAP bind (RFC2544 RX) failed: %s",
+                 strerror(errno));
+        close(s_fd_rx);
+        s_fd_rx = -1;
+        return ESP_FAIL;
+    }
+
+    uint16_t rfc2544_filter = RFC2544_ETHERTYPE;
+
+    if (ioctl(s_fd_rx, L2TAP_S_RCV_FILTER, &rfc2544_filter) < 0) {
+        ESP_LOGE(TAG, "L2TAP RFC2544 filter failed: %s",
+                 strerror(errno));
+        close(s_fd_rx);
+        s_fd_rx = -1;
+        return ESP_FAIL;
+    }
+
+    /*
+     * OAM RX
+     */
+    s_fd_oam_rx = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR | O_NONBLOCK);
+    if (s_fd_oam_rx < 0) {
+        ESP_LOGE(TAG, "L2TAP open (OAM RX) failed: %s",
+                 strerror(errno));
+        close(s_fd_rx);
+        s_fd_rx = -1;
+        return ESP_FAIL;
+    }
+
+    if (ioctl(s_fd_oam_rx, L2TAP_S_INTF_DEVICE, "ETH_DEF") < 0) {
+        ESP_LOGE(TAG, "L2TAP bind (OAM RX) failed: %s",
+                 strerror(errno));
+        close(s_fd_oam_rx);
+        close(s_fd_rx);
+        s_fd_oam_rx = -1;
+        s_fd_rx = -1;
+        return ESP_FAIL;
+    }
+
+    uint16_t oam_filter = OAM_ETHERTYPE;
+
+    if (ioctl(s_fd_oam_rx, L2TAP_S_RCV_FILTER, &oam_filter) < 0) {
+        ESP_LOGE(TAG, "L2TAP OAM filter failed: %s",
+                 strerror(errno));
+        close(s_fd_oam_rx);
+        close(s_fd_rx);
+        s_fd_oam_rx = -1;
+        s_fd_rx = -1;
+        return ESP_FAIL;
+    }
+
+    /*
+     * TX
+     */
     s_fd_tx = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
     if (s_fd_tx < 0) {
-        ESP_LOGE(TAG, "L2TAP open (TX) failed: %s", strerror(errno));
+        ESP_LOGE(TAG, "L2TAP open (TX) failed: %s",
+                 strerror(errno));
+        close(s_fd_oam_rx);
         close(s_fd_rx);
+        s_fd_oam_rx = -1;
+        s_fd_rx = -1;
         return ESP_FAIL;
     }
-    ioctl(s_fd_tx, L2TAP_S_INTF_DEVICE, "ETH_DEF");
+
+    if (ioctl(s_fd_tx, L2TAP_S_INTF_DEVICE, "ETH_DEF") < 0) {
+        ESP_LOGE(TAG, "L2TAP bind (TX) failed: %s",
+                 strerror(errno));
+        close(s_fd_tx);
+        close(s_fd_oam_rx);
+        close(s_fd_rx);
+        s_fd_tx = -1;
+        s_fd_oam_rx = -1;
+        s_fd_rx = -1;
+        return ESP_FAIL;
+    }
 
     xTaskCreate(rx_task, "rfc2544_rx", 4096, NULL, 6, NULL);
+
     return ESP_OK;
 }
 
@@ -106,8 +217,9 @@ static void build_frame(uint8_t *frame, uint32_t run_id, uint32_t seq)
     memcpy(eh->src.addr, s_our_mac, 6);
     eh->type = htons(RFC2544_ETHERTYPE);
 
-    rfc2544_frame_hdr_t hdr = { .run_id = run_id, .seq = seq };
-    memcpy(frame + sizeof(struct eth_hdr), &hdr, sizeof(hdr));
+    rfc2544_test_frame_hdr_t *hdr = (rfc2544_test_frame_hdr_t *)(frame + sizeof(struct eth_hdr));
+    hdr->run_id = run_id;
+    hdr->seq = seq;
     // remaining bytes are left as whatever calloc gave us (zeroed) --
     // RFC2544 doesn't care about payload content, only size/count
 }
@@ -188,4 +300,25 @@ double rfc2544_max_fps(uint16_t frame_size, uint32_t line_rate_bps)
 {
     double bits_per_frame = (frame_size + 8 /* preamble+SFD */ + 12 /* min IFG */) * 8.0;
     return line_rate_bps / bits_per_frame;
+}
+
+bool rfc2544_engine_send_raw(uint16_t ethertype, const uint8_t dest_mac[6],
+                              const void *payload, size_t payload_len)
+{
+    size_t wire_len = sizeof(struct eth_hdr) + payload_len;
+    if (wire_len < 60) wire_len = 60;
+
+    uint8_t *frame = calloc(1, wire_len);
+    if (!frame) return false;
+
+    struct eth_hdr *eh = (struct eth_hdr *)frame;
+    memcpy(eh->dest.addr, dest_mac, 6);
+    memcpy(eh->src.addr, s_our_mac, 6);
+    eh->type = htons(ethertype);
+    memcpy(frame + sizeof(struct eth_hdr), payload, payload_len);
+
+    bool ok = write(s_fd_tx, frame, wire_len) >= 0;
+    if (!ok) ESP_LOGW(TAG, "raw send failed: %s", strerror(errno));
+    free(frame);
+    return ok;
 }

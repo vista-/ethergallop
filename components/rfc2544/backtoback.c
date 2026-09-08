@@ -9,7 +9,7 @@ static const char *TAG = "rfc2544/backtoback";
 #define RFC2544_BTB_ITERATIONS  8
 #define RFC2544_BTB_RX_GRACE_MS 500
 
-void rfc2544_backtoback_test(uint16_t frame_size)
+void rfc2544_backtoback_test(uint16_t frame_size, rfc2544_backtoback_result_t *out)
 {
     uint32_t lo = 0, hi = RFC2544_BTB_MAX_FRAMES;
 
@@ -33,4 +33,8 @@ void rfc2544_backtoback_test(uint16_t frame_size)
     }
 
     ESP_LOGI(TAG, "Back-to-back @%u B: %" PRIu32 " frames max burst, zero loss", frame_size, lo);
+
+    if (out) {
+        *out = (rfc2544_backtoback_result_t){ .ran = true, .max_burst_frames = lo };
+    }
 }

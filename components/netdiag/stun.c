@@ -7,6 +7,7 @@
 #include "esp_random.h"
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
+#include "stun_proto.h"
 #include "netdiag_internal.h"
 #include "stun.h"
 
@@ -42,12 +43,12 @@ typedef struct {
     bool in_use;
 } stun_probe_t;
 
-static void build_stun_binding_request(const uint8_t txid[12], uint8_t out[20])
+static void build_stun_binding_request(const uint8_t txid[12], stun_msg_hdr_t *out)
 {
-    out[0] = 0x00; out[1] = 0x01; // Binding Request
-    out[2] = 0x00; out[3] = 0x00; // length = 0 (no attributes)
-    out[4] = 0x21; out[5] = 0x12; out[6] = 0xA4; out[7] = 0x42; // magic cookie
-    memcpy(out + 8, txid, 12);
+    out->msg_type = htons(STUN_MSG_TYPE_BINDING_REQUEST);
+    out->msg_length = htons(0); // no attributes
+    out->magic_cookie = htonl(STUN_MAGIC_COOKIE);
+    memcpy(out->transaction_id, txid, 12);
 }
 
 /* Returns true and fills *out_seq if buf is a STUN Binding Success
@@ -56,13 +57,13 @@ static bool match_binding_response(const uint8_t *buf, int len,
                                     stun_probe_t *probes, uint32_t sent_so_far,
                                     uint32_t *out_seq)
 {
-    if (len < 20) return false;
-    if (buf[0] != 0x01 || buf[1] != 0x01) return false; // not Binding Success Response
-    if (buf[4] != 0x21 || buf[5] != 0x12 || buf[6] != 0xA4 || buf[7] != 0x42) return false;
+    if (len < (int)sizeof(stun_msg_hdr_t)) return false;
+    const stun_msg_hdr_t *hdr = (const stun_msg_hdr_t *)buf;
+    if (ntohs(hdr->msg_type) != STUN_MSG_TYPE_BINDING_SUCCESS) return false;
+    if (ntohl(hdr->magic_cookie) != STUN_MAGIC_COOKIE) return false;
 
-    const uint8_t *rx_txid = buf + 8;
     for (uint32_t i = 0; i < sent_so_far; i++) {
-        if (probes[i].in_use && memcmp(probes[i].txid, rx_txid, 12) == 0) {
+        if (probes[i].in_use && memcmp(probes[i].txid, hdr->transaction_id, 12) == 0) {
             *out_seq = probes[i].seq;
             return true;
         }
@@ -123,9 +124,9 @@ void stun_udp_loss_probe(netdiag_stun_result_t *out)
         probes[idx].send_time_us = esp_timer_get_time();
         probes[idx].in_use = true;
 
-        uint8_t pkt[20];
-        build_stun_binding_request(probes[idx].txid, pkt);
-        send(sock, pkt, sizeof(pkt), 0);
+        stun_msg_hdr_t pkt;
+        build_stun_binding_request(probes[idx].txid, &pkt);
+        send(sock, &pkt, sizeof(pkt), 0);
         sent++;
 
         int64_t deadline_us = probes[idx].send_time_us + (int64_t)STUN_PROBE_TIMEOUT_MS * 1000;

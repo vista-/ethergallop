@@ -12,6 +12,9 @@
 #include "lwip/sockets.h"
 #include "lwip/icmp6.h"
 #include "lwip/prot/icmp6.h" // ICMP6_TYPE_RA and other ICMPv6 type constants
+#include "net_tlv.h"
+#include "dhcp6_proto.h"
+#include "icmp6_ra_proto.h"
 #include "connect.h"
 
 static const char *TAG = "connect";
@@ -125,34 +128,14 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
 /* ============================================================
  * DHCPv6
  * ============================================================ */
-#define DHCP6_CLIENT_PORT 546
-#define DHCP6_SERVER_PORT 547
-#define DHCP6_SOLICIT      1
-#define DHCP6_REPLY        7
-#define DHCP6_INFO_REQUEST 11
-#define DHCP6_OPT_CLIENTID     1
-#define DHCP6_OPT_IA_NA        3
-#define DHCP6_OPT_ORO          6
-#define DHCP6_OPT_ELAPSED_TIME 8
-#define DHCP6_OPT_RAPID_COMMIT 14
-#define DHCP6_OPT_DNS_SERVERS  23
-
-static void build_duid_ll(uint8_t *buf, int *len, const uint8_t *mac)
+static dhcp6_duid_ll_t build_duid_ll(const uint8_t *mac)
 {
-    buf[0] = 0x00; buf[1] = 0x03; // DUID type 3 = DUID-LL
-    buf[2] = 0x00; buf[3] = 0x01; // hardware type 1 = Ethernet
-    memcpy(buf + 4, mac, 6);
-    *len = 10;
-}
-
-static void dhcp6_append_opt(uint8_t *buf, int *off, uint16_t code, const uint8_t *data, uint16_t len)
-{
-    buf[(*off)++] = code >> 8;
-    buf[(*off)++] = code & 0xFF;
-    buf[(*off)++] = len >> 8;
-    buf[(*off)++] = len & 0xFF;
-    if (len) memcpy(buf + *off, data, len);
-    *off += len;
+    dhcp6_duid_ll_t duid = {
+        .duid_type = htons(3), // DUID-LL
+        .hw_type = htons(1),   // Ethernet
+    };
+    memcpy(duid.mac, mac, 6);
+    return duid;
 }
 
 static int dhcp6_open_and_bind(void)
@@ -176,18 +159,22 @@ static void dhcp6_information_request(const uint8_t *mac)
     int sock = dhcp6_open_and_bind();
     if (sock < 0) return;
 
-    uint8_t duid[10]; int duid_len;
-    build_duid_ll(duid, &duid_len, mac);
+    dhcp6_duid_ll_t duid = build_duid_ll(mac);
 
     uint8_t msg[128];
-    msg[0] = DHCP6_INFO_REQUEST;
-    esp_fill_random(msg + 1, 3); // transaction ID
-    int off = 4;
-    dhcp6_append_opt(msg, &off, DHCP6_OPT_CLIENTID, duid, duid_len);
-    uint8_t elapsed[2] = {0, 0};
-    dhcp6_append_opt(msg, &off, DHCP6_OPT_ELAPSED_TIME, elapsed, sizeof(elapsed));
-    uint8_t oro[2] = {0x00, 0x17}; // request DNS_SERVERS (23)
-    dhcp6_append_opt(msg, &off, DHCP6_OPT_ORO, oro, sizeof(oro));
+    dhcp6_msg_hdr_t *hdr = (dhcp6_msg_hdr_t *)msg;
+    hdr->msg_type = DHCP6_INFO_REQUEST;
+    esp_fill_random(hdr->transaction_id, sizeof(hdr->transaction_id));
+    int off = sizeof(*hdr);
+
+    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_CLIENTID,
+                           (const uint8_t *)&duid, sizeof(duid));
+    uint16_t elapsed = 0;
+    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_ELAPSED_TIME,
+                           (const uint8_t *)&elapsed, sizeof(elapsed));
+    uint16_t oro_dns = htons(DHCP6_OPT_DNS_SERVERS);
+    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_ORO,
+                           (const uint8_t *)&oro_dns, sizeof(oro_dns));
 
     struct sockaddr_in6 dst = { .sin6_family = AF_INET6, .sin6_port = htons(DHCP6_SERVER_PORT) };
     inet_pton(AF_INET6, "ff02::1:2", &dst.sin6_addr);
@@ -199,10 +186,13 @@ static void dhcp6_information_request(const uint8_t *mac)
 
     uint8_t reply[512];
     int n = recv(sock, reply, sizeof(reply), 0);
-    if (n > 0 && reply[0] == DHCP6_REPLY) {
+    const dhcp6_msg_hdr_t *reply_hdr = (const dhcp6_msg_hdr_t *)reply;
+    if (n >= (int)sizeof(*reply_hdr) && reply_hdr->msg_type == DHCP6_REPLY) {
         ESP_LOGI(TAG, "DHCPv6 Information-Request: got Reply (%d bytes)", n);
-        // TODO: walk reply+4..n as code/len/data options; DHCP6_OPT_DNS_SERVERS (23)
-        // holds one or more 16-byte IPv6 addresses.
+        // TODO: walk reply+sizeof(dhcp6_msg_hdr_t)..n as options with
+        // net_tlv_reader_t (NET_TLV_FORMAT_TYPE16_LEN16), same pattern
+        // used to build this request; DHCP6_OPT_DNS_SERVERS (23) holds
+        // one or more 16-byte IPv6 addresses.
     } else {
         ESP_LOGW(TAG, "DHCPv6 Information-Request: no reply (timeout)");
     }
@@ -219,21 +209,25 @@ static void dhcp6_solicit_rapid_commit(const uint8_t *mac)
     int sock = dhcp6_open_and_bind();
     if (sock < 0) return;
 
-    uint8_t duid[10]; int duid_len;
-    build_duid_ll(duid, &duid_len, mac);
+    dhcp6_duid_ll_t duid = build_duid_ll(mac);
 
     uint8_t msg[128];
-    msg[0] = DHCP6_SOLICIT;
-    esp_fill_random(msg + 1, 3);
-    int off = 4;
-    dhcp6_append_opt(msg, &off, DHCP6_OPT_CLIENTID, duid, duid_len);
-    uint8_t elapsed[2] = {0, 0};
-    dhcp6_append_opt(msg, &off, DHCP6_OPT_ELAPSED_TIME, elapsed, sizeof(elapsed));
-    dhcp6_append_opt(msg, &off, DHCP6_OPT_RAPID_COMMIT, NULL, 0);
+    dhcp6_msg_hdr_t *hdr = (dhcp6_msg_hdr_t *)msg;
+    hdr->msg_type = DHCP6_SOLICIT;
+    esp_fill_random(hdr->transaction_id, sizeof(hdr->transaction_id));
+    int off = sizeof(*hdr);
 
-    uint8_t ia_na[12] = {0}; // IAID(4) + T1(4) + T2(4)
-    memcpy(ia_na, mac + 2, 4); // cheap stable IAID derived from MAC tail
-    dhcp6_append_opt(msg, &off, DHCP6_OPT_IA_NA, ia_na, sizeof(ia_na));
+    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_CLIENTID,
+                           (const uint8_t *)&duid, sizeof(duid));
+    uint16_t elapsed = 0;
+    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_ELAPSED_TIME,
+                           (const uint8_t *)&elapsed, sizeof(elapsed));
+    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_RAPID_COMMIT, NULL, 0);
+
+    dhcp6_ia_na_t ia_na = {0};
+    memcpy(&ia_na.iaid, mac + 2, 4); // cheap stable IAID derived from MAC tail
+    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_IA_NA,
+                           (const uint8_t *)&ia_na, sizeof(ia_na));
 
     struct sockaddr_in6 dst = { .sin6_family = AF_INET6, .sin6_port = htons(DHCP6_SERVER_PORT) };
     inet_pton(AF_INET6, "ff02::1:2", &dst.sin6_addr);
@@ -243,7 +237,8 @@ static void dhcp6_solicit_rapid_commit(const uint8_t *mac)
 
     uint8_t reply[512];
     int n = recv(sock, reply, sizeof(reply), 0);
-    if (n > 0 && reply[0] == DHCP6_REPLY) {
+    const dhcp6_msg_hdr_t *reply_hdr = (const dhcp6_msg_hdr_t *)reply;
+    if (n >= (int)sizeof(*reply_hdr) && reply_hdr->msg_type == DHCP6_REPLY) {
         ESP_LOGI(TAG, "DHCPv6 Solicit (rapid commit): got Reply (%d bytes)", n);
         // TODO: walk options for IA_NA (3) -> sub-option IAADDR (5), which
         // holds the leased IPv6 address + preferred/valid lifetimes.
@@ -257,9 +252,6 @@ static void dhcp6_solicit_rapid_commit(const uint8_t *mac)
 /* ============================================================
  * IPv6 Router Advertisement detection
  * ============================================================ */
-#define ND_RA_FLAG_M 0x80
-#define ND_RA_FLAG_O 0x40
-
 static void ra_task(void *arg)
 {
     esp_eth_handle_t eth_handle = (esp_eth_handle_t)arg;
@@ -277,13 +269,12 @@ static void ra_task(void *arg)
         struct sockaddr_in6 src = {0};
         socklen_t slen = sizeof(src);
         int n = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr *)&src, &slen);
-        if (n < 8) continue;
+        if (n < (int)sizeof(icmp6_ra_hdr_t)) continue;
 
-        uint8_t type = buf[0];
-        if (type != ICMP6_TYPE_RA) continue; // manual filter -- see caveat in chat
-        uint8_t flags = buf[5];
-        bool m_bit = flags & ND_RA_FLAG_M;
-        bool o_bit = flags & ND_RA_FLAG_O;
+        const icmp6_ra_hdr_t *ra = (const icmp6_ra_hdr_t *)buf;
+        if (ra->type != ICMP6_TYPE_RA) continue; // manual filter -- see caveat in chat
+        bool m_bit = ra->flags & ND_RA_FLAG_M;
+        bool o_bit = ra->flags & ND_RA_FLAG_O;
 
         char addrstr[46];
         inet_ntop(AF_INET6, &src.sin6_addr, addrstr, sizeof(addrstr));
@@ -306,8 +297,10 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
 {
     s_evt = xEventGroupCreate();
 
-    // Fixed frequency (no DFS) -- just lets tickless idle enter
-    // automatic light sleep whenever nothing holds the lock below.
+    // esp_pm_configure() requires min_freq_mhz == XTAL freq whenever
+    // light_sleep_enable is set (ESP_ERR_NOT_SUPPORTED otherwise) --
+    // DFS down to XTAL comes bundled with automatic light sleep on
+    // this SoC, it's not a separately optional knob.
     esp_pm_config_t pm_cfg = {
         .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
         .min_freq_mhz = CONFIG_XTAL_FREQ,

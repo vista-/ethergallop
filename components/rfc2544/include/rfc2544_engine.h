@@ -50,6 +50,9 @@ bool rfc2544_run_trial(const rfc2544_trial_cfg_t *cfg, rfc2544_trial_result_t *o
  */
 double rfc2544_max_fps(uint16_t frame_size, uint32_t line_rate_bps);
 
+bool rfc2544_engine_send_raw(uint16_t ethertype, const uint8_t dest_mac[6],
+                              const void *payload, size_t payload_len);
+
 #ifdef __cplusplus
 }
 #endif

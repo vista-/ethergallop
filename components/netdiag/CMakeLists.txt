@@ -1,5 +1,5 @@
 idf_component_register(
     SRCS "netdiag.c" "ping.c" "stun.c" "tcp.c" "ext_ip.c"
     INCLUDE_DIRS "include"
-    REQUIRES lwip esp_timer esp_netif esp_http_client connect
+    REQUIRES lwip esp_timer esp_netif esp_http_client connect net_headers
 )

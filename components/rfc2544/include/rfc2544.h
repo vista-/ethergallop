@@ -1,9 +1,83 @@
 #pragma once
+#include <stdint.h>
+#include <stdbool.h>
 #include "esp_eth.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define RFC2544_NUM_FRAME_SIZES 7 // 64/128/256/512/1024/1280/1518 bytes -- see rfc2544.c
+#define RFC2544_FL_MAX_STEPS    6 // frame-loss load sweep points -- see frameloss.c
+
+/**
+ * Fixed-size, packed report of one full RFC2544 pass -- separate
+ * from netdiag_report_t, since this is a different device/protocol
+ * (raw Ethernet loopback vs. IP diagnostics) and gets triggered
+ * differently (see rfc2544_start()'s doc comment below). Packed and
+ * pointer-free on purpose, same reasoning as netdiag_report_t: ready
+ * to memcpy into a BLE GATT characteristic later, including per-
+ * subtest results (throughput/latency/frame loss/back-to-back) once
+ * those can be triggered individually over BLE instead of only as
+ * part of the full suite.
+ */
+#pragma pack(push, 1)
+
+typedef struct {
+    bool ran;
+    float pct_of_line_rate; // 0.0-100.0, highest lossless offered load found
+    uint32_t fps;
+} rfc2544_throughput_result_t;
+
+typedef struct {
+    bool ran;
+    float rtt_min_ms, rtt_avg_ms, rtt_max_ms; // round-trip -- see rfc2544_latency_test()'s doc comment
+} rfc2544_latency_result_t;
+
+typedef struct {
+    uint8_t load_pct; // percent of line rate this step was offered at
+    float loss_pct;
+} rfc2544_frameloss_step_t;
+
+typedef struct {
+    bool ran;
+    rfc2544_frameloss_step_t steps[RFC2544_FL_MAX_STEPS];
+} rfc2544_frameloss_result_t;
+
+typedef struct {
+    bool ran;
+    uint32_t max_burst_frames;
+} rfc2544_backtoback_result_t;
+
+typedef struct {
+    uint16_t frame_size;
+    rfc2544_throughput_result_t throughput;
+    rfc2544_latency_result_t latency;
+    rfc2544_frameloss_result_t frameloss;
+    rfc2544_backtoback_result_t backtoback;
+} rfc2544_size_result_t;
+
+typedef struct {
+    uint32_t uptime_s;      // seconds since boot when this pass ran
+    bool oam_triggered;     // whether the OAM Loopback Control PDU was sent
+    bool loopback_probe_ok; // whether the DUT was confirmed looping before the suite ran
+    rfc2544_size_result_t sizes[RFC2544_NUM_FRAME_SIZES];
+} rfc2544_report_t;
+
+#pragma pack(pop)
+
+/**
+ * Returns the most recently completed RFC2544 pass. Like
+ * netdiag_get_report(), the report is only swapped in whole once a
+ * pass finishes (or aborts after a failed loopback probe), so this
+ * is always a consistent snapshot.
+ *
+ * ponytail: single writer (the rfc2544 task), no lock -- same
+ * reasoning as netdiag_get_report(). Add one if a second concurrent
+ * reader shows up (e.g. a BLE task polling this while a run is in
+ * progress).
+ */
+const rfc2544_report_t *rfc2544_get_report(void);
 
 /**
  * Starts the RFC2544 benchmark suite: a raw-Ethernet loopback tester
@@ -15,13 +89,15 @@ extern "C" {
  * monitor like netdiag/lldp; re-run by resetting the device if you
  * need another pass).
  *
- * Sequence: a loopback probe first (confirms frames are actually
- * coming back before committing to the full suite), then for each
- * of the standard RFC2544 frame sizes (64/128/256/512/1024/1280/1518
- * bytes): throughput (26.1), latency (26.2), frame loss rate (26.3),
- * and back-to-back frames (26.4). Results are logged, not returned
- * -- see netdiag_report_t in the netdiag component if you want this
- * fed into that same BLE-ready struct pattern later.
+ * Sequence: an OAM (802.3ah/Clause 57) Loopback Control PDU is sent
+ * first to ask the DUT to enable loopback on its own, then a
+ * loopback probe confirms frames are actually coming back (whether
+ * because of the OAM trigger or a pre-existing manual loopback
+ * config -- either is fine) before committing to the full suite.
+ * Then for each of the standard RFC2544 frame sizes
+ * (64/128/256/512/1024/1280/1518 bytes): throughput (26.1), latency
+ * (26.2), frame loss rate (26.3), and back-to-back frames (26.4).
+ * Results are logged and also published via rfc2544_get_report().
  *
  * ponytail: this is a fast/embedded read of RFC2544, not a
  * certification-grade one -- trial durations, iteration counts, and

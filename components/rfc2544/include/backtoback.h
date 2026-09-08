@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "rfc2544.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,9 +14,10 @@ extern "C" {
  * 96-bit-time IFG a hardware generator would, so treat the result as
  * a bound on this device's own bursting ability, not a wire-accurate
  * DUT buffer-depth measurement. No line-rate parameter is needed --
- * burst length is a frame count, not a pacing target.
+ * burst length is a frame count, not a pacing target. out may be
+ * NULL if the caller doesn't want the result recorded.
  */
-void rfc2544_backtoback_test(uint16_t frame_size);
+void rfc2544_backtoback_test(uint16_t frame_size, rfc2544_backtoback_result_t *out);
 
 #ifdef __cplusplus
 }

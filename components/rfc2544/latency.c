@@ -8,7 +8,8 @@ static const char *TAG = "rfc2544/latency";
 #define RFC2544_LAT_RX_GRACE_MS  300
 #define RFC2544_LAT_MIN_FPS      10.0 // floor used when throughput_pct came back 0 -- still take a reading
 
-void rfc2544_latency_test(uint16_t frame_size, uint32_t line_rate_bps, float throughput_pct)
+void rfc2544_latency_test(uint16_t frame_size, uint32_t line_rate_bps, float throughput_pct,
+                           rfc2544_latency_result_t *out)
 {
     double fps = rfc2544_max_fps(frame_size, line_rate_bps) * throughput_pct;
     if (fps < RFC2544_LAT_MIN_FPS) fps = RFC2544_LAT_MIN_FPS;
@@ -27,4 +28,13 @@ void rfc2544_latency_test(uint16_t frame_size, uint32_t line_rate_bps, float thr
 
     ESP_LOGI(TAG, "Latency @%u B, ~%.0f fps: RTT min/avg/max=%.2f/%.2f/%.2fms (~one-way avg %.2fms)",
              frame_size, fps, res.rtt_min_ms, res.rtt_avg_ms, res.rtt_max_ms, res.rtt_avg_ms / 2.0f);
+
+    if (out) {
+        *out = (rfc2544_latency_result_t){
+            .ran = true,
+            .rtt_min_ms = res.rtt_min_ms,
+            .rtt_avg_ms = res.rtt_avg_ms,
+            .rtt_max_ms = res.rtt_max_ms,
+        };
+    }
 }

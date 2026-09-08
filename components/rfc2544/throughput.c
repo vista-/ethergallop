@@ -12,7 +12,7 @@ static const char *TAG = "rfc2544/throughput";
 #define RFC2544_TP_ITERATIONS  8
 #define RFC2544_TP_RX_GRACE_MS 300
 
-float rfc2544_throughput_test(uint16_t frame_size, uint32_t line_rate_bps)
+float rfc2544_throughput_test(uint16_t frame_size, uint32_t line_rate_bps, rfc2544_throughput_result_t *out)
 {
     double max_fps = rfc2544_max_fps(frame_size, line_rate_bps);
     double lo = 0.0, hi = 1.0; // fraction of max_fps known to pass / fail
@@ -43,5 +43,14 @@ float rfc2544_throughput_test(uint16_t frame_size, uint32_t line_rate_bps)
     }
 
     ESP_LOGI(TAG, "Throughput @%u B: %.1f%% of line rate (~%.0f fps)", frame_size, lo * 100, max_fps * lo);
+
+    if (out) {
+        *out = (rfc2544_throughput_result_t){
+            .ran = true,
+            .pct_of_line_rate = (float)(lo * 100.0),
+            .fps = (uint32_t)(max_fps * lo),
+        };
+    }
+
     return (float)lo;
 }

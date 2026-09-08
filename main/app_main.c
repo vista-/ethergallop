@@ -19,7 +19,7 @@ void app_main(void)
     // LLDP is link-layer only -- doesn't wait for or need IP, so it
     // starts right away rather than after a lease is obtained.
     lldp_start(eth_handle);
-    rfc2544_start(eth_handle);
+    //rfc2544_start(eth_handle);
 
     // Event-driven: runs its first pass once GOT_IP fires, and again
     // on every subsequent lease after a link flap. Doesn't block.
