@@ -1,24 +1,28 @@
 #pragma once
-
 #include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-bool rfc2544_oam_trigger_remote_loopback(void);
-
-/*
- * Called by the Ethernet RX path for received OAMPDUs.
+/**
+ * Sends a single IEEE 802.3 Clause 57 (802.3ah "EFM OAM"/link fault
+ * management, LFM) Loopback Control PDU with the Enable command,
+ * addressed to the Slow Protocols multicast address. This is a
+ * direct command, not the full OAM discovery handshake the spec
+ * normally runs before loopback control is expected -- see the note
+ * in oam.c. Many loopback-capable DUTs (especially dedicated
+ * loopback testers/responders) honor it anyway; if yours doesn't, it
+ * needs to be pre-configured for loopback manually, same as before
+ * this feature existed.
  *
- * Returns true if the frame was an OAM Information PDU and a
- * peer Local Information TLV was learned.
+ * Fire-and-forget: Loopback Control PDUs aren't acknowledged by the
+ * OAM protocol itself, so this doesn't wait for or check a reply --
+ * rfc2544_probe_loopback(), called right after, is what actually
+ * confirms the loopback took effect. Returns whether the frame was
+ * sent, not whether the remote end acted on it.
  */
-bool rfc2544_oam_handle_rx(
-    const uint8_t *frame,
-    size_t len);
+bool rfc2544_oam_trigger_remote_loopback(void);
 
 #ifdef __cplusplus
 }

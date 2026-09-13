@@ -1,4 +1,5 @@
 #include <string.h>
+#include <inttypes.h>
 #include <sys/socket.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -9,9 +10,13 @@
 #include "esp_eth.h"
 #include "esp_random.h"
 #include "esp_pm.h"
+#include "esp_netif_net_stack.h"
 #include "lwip/sockets.h"
 #include "lwip/icmp6.h"
 #include "lwip/prot/icmp6.h" // ICMP6_TYPE_RA and other ICMPv6 type constants
+#include "lwip/netif.h"
+#include "lwip/dhcp.h" // struct dhcp -- see the caveat in ip_event_handler()
+#include "lwip/pbuf.h" // pbuf_copy_partial() -- for reading option bytes in lwip_dhcp_on_extra_option()
 #include "net_tlv.h"
 #include "dhcp6_proto.h"
 #include "icmp6_ra_proto.h"
@@ -35,6 +40,12 @@ static cb_slot_t s_cbs[MAX_CONNECT_CBS];
 static bool s_link_up = false;
 static bool s_have_ip = false;
 static TaskHandle_t s_ra_task = NULL;
+static connect_dhcp_detail_t s_dhcp_detail;
+
+const connect_dhcp_detail_t *connect_get_dhcp_detail(void)
+{
+    return &s_dhcp_detail;
+}
 
 /* ============================================================
  * Power save on link down / wake on link detect
@@ -50,8 +61,14 @@ static TaskHandle_t s_ra_task = NULL;
  * only goes back to sleep if the link is still down. Same mechanism
  * means any other esp_timer/FreeRTOS timer (e.g. a future BLE
  * advertising interval on S3) keeps firing through sleep too.
+ *
+ * P4 only for now -- see the doc comment on connect_start() in
+ * connect.h. Compiled out entirely on S3+W5500 rather than enabled
+ * with unverified behavior.
  * ============================================================ */
+#if CONFIG_IDF_TARGET_ESP32P4
 static esp_pm_lock_handle_t s_pm_lock;
+#endif
 
 static void dispatch_event(connect_event_t event)
 {
@@ -93,32 +110,111 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
                  speed == ETH_SPEED_100M ? "100" : "10",
                  duplex == ETH_DUPLEX_FULL ? "Full" : "Half");
         s_link_up = true;
+        // Fresh slate for the new DHCP negotiation this link-up will
+        // trigger -- otherwise raw_options from a previous connection
+        // would still be sitting there when lwip_dhcp_on_extra_option()
+        // starts appending the new ones on top.
+        s_dhcp_detail.num_raw_options = 0;
         if (s_ra_task) vTaskResume(s_ra_task);
+#if CONFIG_IDF_TARGET_ESP32P4
         esp_pm_lock_acquire(s_pm_lock);
+#endif
         dispatch_event(CONNECT_EVENT_LINK_UP);
     } else if (id == ETHERNET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "Link DOWN");
         s_link_up = false;
         s_have_ip = false; // addressing is no longer considered valid once the link drops
+        s_dhcp_detail.valid = false;
         if (s_ra_task) vTaskSuspend(s_ra_task);
+#if CONFIG_IDF_TARGET_ESP32P4
         esp_pm_lock_release(s_pm_lock);
+#endif
         dispatch_event(CONNECT_EVENT_LINK_DOWN);
     }
+}
+
+// Called by lwIP for every option it encounters while parsing a
+// DHCP Offer/ACK -- in addition to, not instead of, whatever lwIP's
+// own parser does with options it recognizes (subnet mask, router,
+// lease time, etc. still end up in the named fields below too, via
+// the normal path). Requires CONFIG_LWIP_HOOK_DHCP_EXTRA_OPTION set
+// to Custom -- see the comment in sdkconfig.defaults. This is how
+// connect_dhcp_detail_t.raw_options captures things like
+// vendor-specific options (43, 224-254) that nothing else in this
+// codebase would otherwise ever see.
+//
+// Runs on whichever task lwIP processes the incoming DHCP packet on
+// (not necessarily the same task as ip_event_handler below) --
+// writing into s_dhcp_detail here and reading it again in
+// ip_event_handler is safe without a lock because GOT_IP always
+// fires strictly after option parsing finishes for that packet, and
+// posting that event through esp_event's queue is itself a
+// synchronization point.
+void lwip_dhcp_on_extra_option(struct dhcp *dhcp, uint8_t state, uint8_t option, uint8_t len,
+                                struct pbuf *p, uint16_t offset)
+{
+    if (s_dhcp_detail.num_raw_options >= CONNECT_DHCP_MAX_OPTIONS) return; // cap hit -- see the define's comment
+
+    connect_dhcp_raw_option_t *entry = &s_dhcp_detail.raw_options[s_dhcp_detail.num_raw_options++];
+    entry->code = option;
+    entry->len = len; // original on-wire length, even if the copy below is truncated
+    uint16_t copy_len = len < CONNECT_DHCP_MAX_OPT_VALUE ? len : CONNECT_DHCP_MAX_OPT_VALUE;
+    pbuf_copy_partial(p, entry->value, copy_len, offset);
 }
 
 static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
 {
     if (id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "DHCPv4 lease: IP=" IPSTR " GW=" IPSTR " MASK=" IPSTR,
-                 IP2STR(&event->ip_info.ip),
-                 IP2STR(&event->ip_info.gw),
-                 IP2STR(&event->ip_info.netmask));
-        /* Lease *time* isn't exposed via esp_netif's public API -- it
-         * lives in lwIP's internal netif->dhcp struct if you need it
-         * (needs lwip/dhcp.h + LWIP_DHCP=1); inspect that struct
-         * directly for your IDF/lwIP version rather than assuming
-         * field names. */
+
+        connect_dhcp_detail_t detail = { .valid = true };
+        esp_ip4addr_ntoa(&event->ip_info.ip, detail.ip, sizeof(detail.ip));
+        esp_ip4addr_ntoa(&event->ip_info.gw, detail.gateway, sizeof(detail.gateway));
+        esp_ip4addr_ntoa(&event->ip_info.netmask, detail.netmask, sizeof(detail.netmask));
+
+        esp_netif_dns_info_t dns;
+        if (esp_netif_get_dns_info(event->esp_netif, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK &&
+            dns.ip.type == ESP_IPADDR_TYPE_V4) {
+            esp_ip4addr_ntoa(&dns.ip.u_addr.ip4, detail.dns_main, sizeof(detail.dns_main));
+        }
+        if (esp_netif_get_dns_info(event->esp_netif, ESP_NETIF_DNS_BACKUP, &dns) == ESP_OK &&
+            dns.ip.type == ESP_IPADDR_TYPE_V4) {
+            esp_ip4addr_ntoa(&dns.ip.u_addr.ip4, detail.dns_backup, sizeof(detail.dns_backup));
+        }
+
+        // CAVEAT: lease/renew/rebind timers (DHCP options 51/58/59)
+        // aren't exposed via esp_netif's public API at all -- this
+        // reaches into lwIP's own struct dhcp via the underlying
+        // struct netif*. Field names (offered_t0_lease/t1_renew/
+        // t2_rebind) confirmed against espressif/esp-lwip (this
+        // project's actual lwIP fork), but not against the exact
+        // pinned IDF version -- re-check lwip/dhcp.h if a future IDF
+        // bump changes them; fields left at 0 costs nothing if so.
+        struct netif *lwip_netif = esp_netif_get_netif_impl(event->esp_netif);
+        struct dhcp *dhcp = lwip_netif ? netif_dhcp_data(lwip_netif) : NULL;
+        if (dhcp) {
+            detail.lease_time_s = dhcp->offered_t0_lease;
+            detail.renew_time_s = dhcp->offered_t1_renew;
+            detail.rebind_time_s = dhcp->offered_t2_rebind;
+        }
+
+        ESP_LOGI(TAG, "DHCPv4 lease: IP=%s GW=%s MASK=%s DNS=%s/%s "
+                      "lease=%" PRIu32 "s renew=%" PRIu32 "s rebind=%" PRIu32 "s (%u raw options captured)",
+                 detail.ip, detail.gateway, detail.netmask,
+                 detail.dns_main[0] ? detail.dns_main : "(none)",
+                 detail.dns_backup[0] ? detail.dns_backup : "(none)",
+                 detail.lease_time_s, detail.renew_time_s, detail.rebind_time_s,
+                 s_dhcp_detail.num_raw_options);
+
+        // lwip_dhcp_on_extra_option() already wrote raw_options
+        // directly into s_dhcp_detail while this packet was being
+        // parsed (before this handler even ran) -- carry that
+        // forward into `detail` instead of overwriting it with the
+        // fresh (empty) one below.
+        detail.num_raw_options = s_dhcp_detail.num_raw_options;
+        memcpy(detail.raw_options, s_dhcp_detail.raw_options, sizeof(detail.raw_options));
+
+        s_dhcp_detail = detail; // single writer, one-shot publish -- see connect.h
         s_have_ip = true;
         xEventGroupSetBits(s_evt, BIT_GOT_IP);
         dispatch_event(CONNECT_EVENT_GOT_IP);
@@ -297,6 +393,7 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
 {
     s_evt = xEventGroupCreate();
 
+#if CONFIG_IDF_TARGET_ESP32P4
     // esp_pm_configure() requires min_freq_mhz == XTAL freq whenever
     // light_sleep_enable is set (ESP_ERR_NOT_SUPPORTED otherwise) --
     // DFS down to XTAL comes bundled with automatic light sleep on
@@ -308,6 +405,7 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
     };
     ESP_ERROR_CHECK(esp_pm_configure(&pm_cfg));
     ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "eth_link", &s_pm_lock));
+#endif
 
     ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler, NULL));

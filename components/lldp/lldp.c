@@ -8,93 +8,74 @@
 #include "esp_eth.h"
 #include "lwip/prot/ethernet.h"
 #include "esp_vfs_l2tap.h"
+#include "net_tlv.h"
+#include "lldp_proto.h"
 #include "connect.h"
 #include "lldp.h"
 
 static const char *TAG = "lldp";
 
 /* ============================================================
- * TLV type constants (IEEE 802.1AB)
- * ============================================================ */
-#define LLDP_TLV_END          0
-#define LLDP_TLV_CHASSIS_ID   1
-#define LLDP_TLV_PORT_ID      2
-#define LLDP_TLV_TTL          3
-#define LLDP_TLV_PORT_DESC    4
-#define LLDP_TLV_SYSTEM_NAME  5
-#define LLDP_TLV_SYSTEM_DESC  6
-#define LLDP_TLV_SYSTEM_CAP   7
-#define LLDP_TLV_MGMT_ADDR    8
-#define LLDP_TLV_ORG_SPECIFIC 127
-
-/* IEEE 802.1 org-specific TLVs (OUI 00-80-C2) carry VLAN info */
-#define IEEE8021_SUBTYPE_PORT_VLAN_ID 1 // native/untagged VLAN (PVID)
-#define IEEE8021_SUBTYPE_VLAN_NAME    3 // one instance per VLAN on the port
-
-/* ============================================================
  * RX: TLV walk / parse
  * ============================================================ */
 static void parse_org_specific(const uint8_t *tlv, uint16_t tlv_len)
 {
-    if (tlv_len < 4) return; // 3-byte OUI + 1-byte subtype minimum
-    if (!(tlv[0] == 0x00 && tlv[1] == 0x80 && tlv[2] == 0xC2)) return; // not IEEE 802.1
-    uint8_t subtype = tlv[3];
-    const uint8_t *body = tlv + 4;
-    uint16_t body_len = tlv_len - 4;
+    if (tlv_len < sizeof(lldp_org_specific_hdr_t)) return;
+    const lldp_org_specific_hdr_t *org = (const lldp_org_specific_hdr_t *)tlv;
+    if (!(org->oui[0] == 0x00 && org->oui[1] == 0x80 && org->oui[2] == 0xC2)) return; // not IEEE 802.1
 
-    if (subtype == IEEE8021_SUBTYPE_PORT_VLAN_ID && body_len >= 2) {
-        uint16_t pvid = (body[0] << 8) | body[1];
-        ESP_LOGI(TAG, "LLDP Native/Untagged VLAN (PVID): %u", pvid);
-    } else if (subtype == IEEE8021_SUBTYPE_VLAN_NAME && body_len >= 3) {
-        uint16_t vid = (body[0] << 8) | body[1];
-        uint8_t name_len = body[2];
+    uint16_t body_len = tlv_len - sizeof(lldp_org_specific_hdr_t);
+    const uint8_t *body = org->data;
+
+    if (org->subtype == IEEE8021_SUBTYPE_PORT_VLAN_ID && body_len >= sizeof(ieee8021_port_vlan_id_t)) {
+        const ieee8021_port_vlan_id_t *pvid_tlv = (const ieee8021_port_vlan_id_t *)body;
+        ESP_LOGI(TAG, "LLDP Native/Untagged VLAN (PVID): %u", ntohs(pvid_tlv->pvid));
+    } else if (org->subtype == IEEE8021_SUBTYPE_VLAN_NAME && body_len >= sizeof(ieee8021_vlan_name_t)) {
+        const ieee8021_vlan_name_t *vname = (const ieee8021_vlan_name_t *)body;
         char name[33] = {0};
-        int n = name_len < (int)sizeof(name) - 1 ? name_len : (int)sizeof(name) - 1;
-        if (body_len >= 3 + n) memcpy(name, body + 3, n);
-        ESP_LOGI(TAG, "LLDP VLAN %u present on port: \"%s\"", vid, name);
+        int n = vname->name_len < (int)sizeof(name) - 1 ? vname->name_len : (int)sizeof(name) - 1;
+        if (body_len >= sizeof(ieee8021_vlan_name_t) + n) memcpy(name, vname->name, n);
+        ESP_LOGI(TAG, "LLDP VLAN %u present on port: \"%s\"", ntohs(vname->vid), name);
     }
 }
 
 static void process_lldpdu(const uint8_t *buf, int len)
 {
-    int i = 0;
-    while (i + 2 <= len) {
-        uint16_t tlv_hdr = (buf[i] << 8) | buf[i + 1];
-        uint8_t type = tlv_hdr >> 9;
-        uint16_t tlv_len = tlv_hdr & 0x01FF;
-        if (type == LLDP_TLV_END) break;
-        if (i + 2 + tlv_len > len) break;
-        const uint8_t *tlv = &buf[i + 2];
+    net_tlv_reader_t r;
+    net_tlv_reader_init(&r, buf, len, NET_TLV_FORMAT_LLDP);
 
-        switch (type) {
+    net_tlv_t tlv;
+    while (net_tlv_reader_next(&r, &tlv)) {
+        if (tlv.type == LLDP_TLV_END) break;
+
+        switch (tlv.type) {
             case LLDP_TLV_PORT_DESC: {
                 char desc[64] = {0};
-                int n = tlv_len < (int)sizeof(desc) - 1 ? tlv_len : (int)sizeof(desc) - 1;
-                memcpy(desc, tlv, n);
+                int n = tlv.length < (int)sizeof(desc) - 1 ? tlv.length : (int)sizeof(desc) - 1;
+                memcpy(desc, tlv.value, n);
                 ESP_LOGI(TAG, "LLDP Port Description: %s", desc);
                 break;
             }
             case LLDP_TLV_SYSTEM_NAME: {
                 char name[64] = {0};
-                int n = tlv_len < (int)sizeof(name) - 1 ? tlv_len : (int)sizeof(name) - 1;
-                memcpy(name, tlv, n);
+                int n = tlv.length < (int)sizeof(name) - 1 ? tlv.length : (int)sizeof(name) - 1;
+                memcpy(name, tlv.value, n);
                 ESP_LOGI(TAG, "LLDP System Name: %s", name);
                 break;
             }
             case LLDP_TLV_SYSTEM_DESC: {
                 char desc[128] = {0};
-                int n = tlv_len < (int)sizeof(desc) - 1 ? tlv_len : (int)sizeof(desc) - 1;
-                memcpy(desc, tlv, n);
+                int n = tlv.length < (int)sizeof(desc) - 1 ? tlv.length : (int)sizeof(desc) - 1;
+                memcpy(desc, tlv.value, n);
                 ESP_LOGI(TAG, "LLDP System Description: %s", desc);
                 break;
             }
             case LLDP_TLV_ORG_SPECIFIC:
-                parse_org_specific(tlv, tlv_len);
+                parse_org_specific(tlv.value, tlv.length);
                 break;
             default:
                 break; // chassis ID, port ID, TTL, mgmt addr -- not requested
         }
-        i += 2 + tlv_len;
     }
 }
 
@@ -108,7 +89,7 @@ static void lldp_rx_task(void *arg)
     const char *ifkey = "ETH_DEF";
     ioctl(fd, L2TAP_S_INTF_DEVICE, ifkey);
 
-    uint16_t ethertype = 0x88CC; // LLDP -- plain value, no filter struct
+    uint16_t ethertype = LLDP_ETHERTYPE;
     ioctl(fd, L2TAP_S_RCV_FILTER, &ethertype);
 
     uint8_t buf[512];
@@ -126,17 +107,6 @@ static void lldp_rx_task(void *arg)
  * ============================================================ */
 #define LLDP_TX_INTERVAL_SEC 30
 #define LLDP_TTL_SEC         120 // convention: ~4x the transmit interval
-
-static const uint8_t LLDP_MULTICAST_MAC[6] = {0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E};
-
-static void append_tlv(uint8_t *buf, int *offset, uint8_t type, const uint8_t *value, uint16_t len)
-{
-    uint16_t tlv_hdr = (type << 9) | (len & 0x01FF);
-    buf[(*offset)++] = tlv_hdr >> 8;
-    buf[(*offset)++] = tlv_hdr & 0xFF;
-    if (len) memcpy(buf + *offset, value, len);
-    *offset += len;
-}
 
 static void lldp_tx_task(void *arg)
 {
@@ -159,24 +129,27 @@ static void lldp_tx_task(void *arg)
     struct eth_hdr *hdr = (struct eth_hdr *)frame;
     memcpy(hdr->dest.addr, LLDP_MULTICAST_MAC, 6);
     memcpy(hdr->src.addr, our_mac, 6);
-    hdr->type = htons(0x88CC);
+    hdr->type = htons(LLDP_ETHERTYPE);
 
     uint8_t *lldpdu = frame + sizeof(struct eth_hdr);
     int off = 0;
 
-    uint8_t chassis_val[7] = {4}; // subtype 4 = MAC address
-    memcpy(chassis_val + 1, our_mac, 6);
-    append_tlv(lldpdu, &off, LLDP_TLV_CHASSIS_ID, chassis_val, sizeof(chassis_val));
+    lldp_chassis_id_mac_t chassis = { .subtype = 4 }; // 4 = MAC address
+    memcpy(chassis.mac, our_mac, 6);
+    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_CHASSIS_ID,
+                           (const uint8_t *)&chassis, sizeof(chassis));
 
-    uint8_t port_id_val[] = {7, '1'}; // subtype 7 = locally assigned
-    append_tlv(lldpdu, &off, LLDP_TLV_PORT_ID, port_id_val, sizeof(port_id_val));
+    lldp_port_id_local_t port_id = { .subtype = 7, .id = { '1' } }; // 7 = locally assigned
+    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_ID,
+                           (const uint8_t *)&port_id, sizeof(port_id));
 
-    uint8_t ttl_val[2] = {LLDP_TTL_SEC >> 8, LLDP_TTL_SEC & 0xFF};
-    append_tlv(lldpdu, &off, LLDP_TLV_TTL, ttl_val, sizeof(ttl_val));
+    lldp_ttl_t ttl = { .ttl_seconds = htons(LLDP_TTL_SEC) };
+    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_TTL,
+                           (const uint8_t *)&ttl, sizeof(ttl));
 
-    append_tlv(lldpdu, &off, LLDP_TLV_PORT_DESC, (const uint8_t *)"TEST", 4);
-    append_tlv(lldpdu, &off, LLDP_TLV_SYSTEM_NAME, (const uint8_t *)"EtherGallop", 11);
-    append_tlv(lldpdu, &off, LLDP_TLV_END, NULL, 0);
+    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_DESC, (const uint8_t *)"TEST", 4);
+    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_SYSTEM_NAME, (const uint8_t *)"EtherGallop", 11);
+    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_END, NULL, 0);
 
     int total_len = sizeof(struct eth_hdr) + off;
     int frame_len = total_len < 60 ? 60 : total_len; // pad to Ethernet minimum

@@ -1,2 +1,9 @@
 dependencies:
-  espressif/ip101: "*"
+  espressif/ip101:
+    version: "*"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/w5500:
+    version: "^2.0.0"
+    rules:
+      - if: "target in [esp32s3]"

@@ -50,6 +50,13 @@ bool rfc2544_run_trial(const rfc2544_trial_cfg_t *cfg, rfc2544_trial_result_t *o
  */
 double rfc2544_max_fps(uint16_t frame_size, uint32_t line_rate_bps);
 
+/**
+ * Sends one raw Ethernet frame from this device's MAC to dest_mac
+ * with the given ethertype and payload, padded up to the Ethernet
+ * minimum. For one-off control frames (e.g. an OAM PDU) that aren't
+ * part of a measured trial -- rfc2544_run_trial() owns the
+ * TX/RX/measurement path for actual test traffic.
+ */
 bool rfc2544_engine_send_raw(uint16_t ethertype, const uint8_t dest_mac[6],
                               const void *payload, size_t payload_len);
 

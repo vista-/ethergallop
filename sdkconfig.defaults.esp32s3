@@ -1,0 +1,17 @@
+# S3 + W5500 (SPI Ethernet) -- board is a placeholder, see
+# board_eth_init_esp32s3_w5500.c for the actual GPIOs.
+#
+# CONFIG_PM_ENABLE / CONFIG_FREERTOS_USE_TICKLESS_IDLE are already
+# set in the shared sdkconfig.defaults and apply here too -- ESP-IDF
+# merges both files for a given target, this one only needs
+# additions/overrides specific to S3+W5500.
+
+# Umbrella flag for SPI-based Ethernet support. UNVERIFIED: this
+# project has never had the esp32s3 target actually set (`idf.py
+# set-target esp32s3`), so unlike every sdkconfig symbol referenced
+# elsewhere in this project, this hasn't been checked against a real
+# generated sdkconfig. Confirm it's still the right symbol (and
+# still needed at all, now that espressif/w5500 is a standalone
+# registry component rather than bundled in esp_eth) via
+# `idf.py set-target esp32s3 && idf.py menuconfig` before relying on it.
+CONFIG_ETH_USE_SPI_ETHERNET=y

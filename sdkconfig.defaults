@@ -3,3 +3,20 @@ CONFIG_ESP_NETIF_L2_TAP=y
 
 # Required for RA detection / DHCPv6 -- confirm still default-on for your IDF version
 CONFIG_LWIP_IPV6=y
+
+# Automatic light sleep -- connect.c holds an ESP_PM_NO_LIGHT_SLEEP lock
+# while link is up and releases it on link down, so idle time is only
+# reclaimed once there's actually nothing on the wire.
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+
+# Calls our own lwip_dhcp_on_extra_option() (connect.c) for every
+# DHCP option seen while parsing an Offer/ACK -- including
+# vendor-specific ones lwIP itself has no built-in use for and would
+# otherwise silently discard. Target-agnostic (pure lwIP feature),
+# so this lives in the shared defaults, not a per-target file.
+# UNVERIFIED exact symbol: this project has no generated sdkconfig
+# with this hook enabled yet. If it doesn't take effect, check
+# menuconfig -> Component config -> LWIP -> Hooks -> "DHCP: Extra
+# option hook" and set it to Custom there instead.
+CONFIG_LWIP_HOOK_DHCP_EXTRA_OPTION_CUSTOM=y

@@ -1,358 +1,83 @@
-#include <errno.h>
 #include <math.h>
-#include <inttypes.h>
-#include <stdlib.h>
-#include <string.h>
-
 #include <sys/socket.h>
 #include <netdb.h>
-
 #include "esp_log.h"
-#include "esp_timer.h"
-#include "esp_random.h"
-
 #include "lwip/inet.h"
-#include "lwip/inet_chksum.h"
-#include "lwip/ip.h"
-#include "lwip/icmp.h"
-
+#include "ping/ping_sock.h"
 #include "ping.h"
 
 static const char *TAG = "netdiag/ping";
 
-#define PING_COUNT       10
-#define PING_INTERVAL_MS 20
-#define PING_TIMEOUT_MS  1000
-#define PING_DATA_SIZE   32
-
+/* ============================================================
+ * Ping
+ * ============================================================ */
 typedef struct {
-    const char *label;
-    double *rtt_samples_ms;
+    const char *label; // caller must pass a string with static/program lifetime
+    double *rtt_samples;
     int sample_count;
     int max_samples;
-    netdiag_ping_result_t *out;
+    netdiag_ping_result_t *out; // NULL if caller doesn't want it recorded
 } ping_ctx_t;
 
-typedef struct {
-    struct icmp_echo_hdr hdr;
-    uint8_t data[PING_DATA_SIZE];
-} icmp_packet_t;
-
-
-/* ============================================================
- * ICMP checksum
- * ============================================================ */
-
-static uint16_t icmp_checksum(const void *data, size_t len)
+static void on_ping_success(esp_ping_handle_t hdl, void *args)
 {
-    return inet_chksum(data, (u16_t)len);
-}
-
-
-/* ============================================================
- * Wait for the matching ICMP reply
- * ============================================================ */
-
-static bool receive_ping_reply(
-    int sock,
-    uint16_t id,
-    uint16_t seq,
-    int64_t start_us,
-    int64_t *rtt_us)
-{
-    uint8_t rxbuf[128];
-
-    for (;;) {
-        struct sockaddr_in from;
-        socklen_t from_len = sizeof(from);
-
-        int len = recvfrom(
-            sock,
-            rxbuf,
-            sizeof(rxbuf),
-            0,
-            (struct sockaddr *)&from,
-            &from_len);
-
-        if (len < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK ||
-                errno == ETIMEDOUT) {
-                return false;
-            }
-
-            return false;
-        }
-
-        /*
-         * Raw IPv4 sockets return:
-         *
-         *   IPv4 header + ICMP header + payload
-         */
-        if (len < (int)(sizeof(struct ip_hdr) +
-                        sizeof(struct icmp_echo_hdr))) {
-            continue;
-        }
-
-        struct ip_hdr *iph = (struct ip_hdr *)rxbuf;
-
-        uint16_t ip_header_len = IPH_HL_BYTES(iph);
-
-        if (ip_header_len < sizeof(struct ip_hdr) ||
-            len < ip_header_len + (int)sizeof(struct icmp_echo_hdr)) {
-            continue;
-        }
-
-        struct icmp_echo_hdr *reply =
-            (struct icmp_echo_hdr *)(rxbuf + ip_header_len);
-
-        if (reply->type != ICMP_ER)
-            continue;
-
-        if (reply->code != 0)
-            continue;
-
-        if (reply->id != lwip_htons(id))
-            continue;
-
-        if (reply->seqno != lwip_htons(seq))
-            continue;
-
-        /*
-         * Timestamp as soon as the matching packet has been
-         * returned from recvfrom().
-         */
-        int64_t end_us = esp_timer_get_time();
-
-        *rtt_us = end_us - start_us;
-
-        return true;
+    ping_ctx_t *ctx = (ping_ctx_t *)args;
+    uint32_t elapsed_time;
+    esp_ping_get_profile(hdl, ESP_PING_PROF_TIMEGAP, &elapsed_time, sizeof(elapsed_time));
+    if (ctx->sample_count < ctx->max_samples) {
+        ctx->rtt_samples[ctx->sample_count++] = elapsed_time;
     }
 }
 
-
-/* ============================================================
- * One ping
- * ============================================================ */
-
-static bool ping_once(
-    int sock,
-    const struct sockaddr_in *dest,
-    uint16_t id,
-    uint16_t seq,
-    int64_t *rtt_us)
+static void on_ping_timeout(esp_ping_handle_t hdl, void *args)
 {
-    icmp_packet_t packet;
-    memset(&packet, 0, sizeof(packet));
-
-    packet.hdr.type = ICMP_ECHO;
-    packet.hdr.code = 0;
-    packet.hdr.id = lwip_htons(id);
-    packet.hdr.seqno = lwip_htons(seq);
-
-    for (int i = 0; i < PING_DATA_SIZE; i++)
-        packet.data[i] = (uint8_t)i;
-
-    packet.hdr.chksum = 0;
-    packet.hdr.chksum =
-        icmp_checksum(&packet, sizeof(packet));
-
-    /*
-     * Start immediately before sendto().
-     *
-     * esp_timer_get_time() has 1-us resolution.
-     */
-    int64_t start_us = esp_timer_get_time();
-
-    ssize_t sent = sendto(
-        sock,
-        &packet,
-        sizeof(packet),
-        0,
-        (const struct sockaddr *)dest,
-        sizeof(*dest));
-
-    if (sent != sizeof(packet))
-        return false;
-
-    return receive_ping_reply(
-        sock,
-        id,
-        seq,
-        start_us,
-        rtt_us);
+    // Loss is derived from ESP_PING_PROF_REQUEST/REPLY in on_ping_end instead
+    // of counting timeouts here -- no per-packet action needed.
 }
 
-
-/* ============================================================
- * Ping target
- * ============================================================ */
-
-static void ping_target(
-    const char *label,
-    ip_addr_t target,
-    netdiag_ping_result_t *out)
+static void on_ping_end(esp_ping_handle_t hdl, void *args)
 {
-    ESP_LOGI(TAG, "Pinging %s...", label);
+    ping_ctx_t *ctx = (ping_ctx_t *)args;
 
-    int sock = socket(
-        AF_INET,
-        SOCK_RAW,
-        IPPROTO_ICMP);
+    uint32_t transmitted, received, total_time_ms;
+    esp_ping_get_profile(hdl, ESP_PING_PROF_REQUEST, &transmitted, sizeof(transmitted));
+    esp_ping_get_profile(hdl, ESP_PING_PROF_REPLY, &received, sizeof(received));
+    esp_ping_get_profile(hdl, ESP_PING_PROF_DURATION, &total_time_ms, sizeof(total_time_ms));
 
-    if (sock < 0) {
-        ESP_LOGE(TAG,
-                 "Failed to create ICMP socket: errno=%d",
-                 errno);
-        return;
-    }
+    double loss_pct = transmitted ? ((double)(transmitted - received) * 100.0 / transmitted) : 0.0;
 
-    /*
-     * recvfrom() timeout.
-     */
-    struct timeval timeout = {
-        .tv_sec = PING_TIMEOUT_MS / 1000,
-        .tv_usec = (PING_TIMEOUT_MS % 1000) * 1000,
-    };
-
-    if (setsockopt(
-            sock,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            &timeout,
-            sizeof(timeout)) != 0) {
-        ESP_LOGE(TAG,
-                 "Failed to set SO_RCVTIMEO: errno=%d",
-                 errno);
-        close(sock);
-        return;
-    }
-
-    struct sockaddr_in dest = {0};
-
-    dest.sin_family = AF_INET;
-    inet_addr_from_ip4addr(
-        &dest.sin_addr,
-        ip_2_ip4(&target));
-
-    /*
-     * Use a random identifier so replies from another
-     * ping instance don't get mistaken for ours.
-     */
-    uint16_t id = (uint16_t)esp_random();
-
-    double rtt[PING_COUNT];
-    int received = 0;
-
-    int64_t test_start_us = esp_timer_get_time();
-
-    for (uint16_t seq = 1; seq <= PING_COUNT; seq++) {
-        int64_t rtt_us = 0;
-
-        if (ping_once(
-                sock,
-                &dest,
-                id,
-                seq,
-                &rtt_us)) {
-
-            rtt[received++] =
-                (double)rtt_us / 1000.0;
-
-            ESP_LOGD(
-                TAG,
-                "Ping %s seq=%u RTT=%.2fms",
-                label,
-                seq,
-                (double)rtt_us / 1000.0);
-        } else {
-            ESP_LOGD(
-                TAG,
-                "Ping %s seq=%u timeout",
-                label,
-                seq);
+    double rtt_min = 0, rtt_max = 0, rtt_avg = 0, jitter = 0;
+    if (ctx->sample_count) {
+        double sum = 0;
+        rtt_min = rtt_max = ctx->rtt_samples[0];
+        for (int i = 0; i < ctx->sample_count; i++) {
+            double v = ctx->rtt_samples[i];
+            sum += v;
+            if (v < rtt_min) rtt_min = v;
+            if (v > rtt_max) rtt_max = v;
         }
-
-        if (seq < PING_COUNT)
-            vTaskDelay(pdMS_TO_TICKS(PING_INTERVAL_MS));
+        rtt_avg = sum / ctx->sample_count;
+        double var_sum = 0;
+        for (int i = 0; i < ctx->sample_count; i++) {
+            double d = ctx->rtt_samples[i] - rtt_avg;
+            var_sum += d * d;
+        }
+        jitter = sqrt(var_sum / ctx->sample_count);
     }
 
-    int64_t test_end_us = esp_timer_get_time();
-
-    close(sock);
-
-    double loss_pct =
-        ((double)(PING_COUNT - received) * 100.0) /
-        PING_COUNT;
-
-    double rtt_min = 0.0;
-    double rtt_max = 0.0;
-    double rtt_avg = 0.0;
-    double jitter = 0.0;
-
-    if (received > 0) {
-        rtt_min = rtt[0];
-        rtt_max = rtt[0];
-
-        double sum = 0.0;
-
-        for (int i = 0; i < received; i++) {
-            if (rtt[i] < rtt_min)
-                rtt_min = rtt[i];
-
-            if (rtt[i] > rtt_max)
-                rtt_max = rtt[i];
-
-            sum += rtt[i];
-        }
-
-        rtt_avg = sum / received;
-
-        /*
-         * Standard deviation of RTT samples.
-         */
-        double variance = 0.0;
-
-        for (int i = 0; i < received; i++) {
-            double d = rtt[i] - rtt_avg;
-            variance += d * d;
-        }
-
-        jitter = sqrt(variance / received);
-    }
-
-    uint32_t total_time_ms =
-        (uint32_t)((test_end_us - test_start_us) / 1000);
-
-    ESP_LOGI(
-        TAG,
-        "Ping %s: sent=%d received=%d loss=%.2f%% time=%" PRIu32 "ms",
-        label,
-        PING_COUNT,
-        received,
-        loss_pct,
-        total_time_ms);
-
-    if (received > 0) {
-        ESP_LOGI(
-            TAG,
-            "Ping %s RTT: min=%.2fms avg=%.2fms max=%.2fms "
-            "jitter(stddev)=%.2fms",
-            label,
-            rtt_min,
-            rtt_avg,
-            rtt_max,
-            jitter);
+    ESP_LOGI(TAG, "Ping %s: sent=%" PRIu32 " received=%" PRIu32 " loss=%.2f%% time=%" PRIu32 "ms",
+             ctx->label, transmitted, received, loss_pct, total_time_ms);
+    if (ctx->sample_count) {
+        ESP_LOGI(TAG, "Ping %s RTT: min=%.1fms avg=%.1fms max=%.1fms jitter(stddev)=%.1fms",
+                 ctx->label, rtt_min, rtt_avg, rtt_max, jitter);
     } else {
-        ESP_LOGW(
-            TAG,
-            "Ping %s: no replies received",
-            label);
+        ESP_LOGW(TAG, "Ping %s: no replies received", ctx->label);
     }
 
-    if (out) {
-        *out = (netdiag_ping_result_t){
+    if (ctx->out) {
+        *ctx->out = (netdiag_ping_result_t){
             .ran = true,
-            .sent = PING_COUNT,
+            .sent = transmitted,
             .received = received,
             .loss_pct = (float)loss_pct,
             .rtt_min_ms = (float)rtt_min,
@@ -361,42 +86,49 @@ static void ping_target(
             .jitter_ms = (float)jitter,
         };
     }
+
+    free(ctx->rtt_samples);
+    free(ctx);
+    esp_ping_delete_session(hdl); // wasn't cleaned up before -- sessions would've leaked
 }
 
-
-/* ============================================================
- * Public API -- unchanged
- * ============================================================ */
-
-void ping_host(
-    const char *host,
-    netdiag_ping_result_t *out)
+static void ping_target(const char *label, ip_addr_t target, netdiag_ping_result_t *out)
 {
-    struct addrinfo hints = {
-        .ai_family = AF_INET,
-        .ai_socktype = SOCK_RAW,
+    ESP_LOGI(TAG, "Pinging %s...", label);
+    esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+    cfg.target_addr = target;
+    cfg.count = 3;
+    cfg.interval_ms = 10;
+
+    ping_ctx_t *ctx = calloc(1, sizeof(ping_ctx_t));
+    ctx->label = label;
+    ctx->max_samples = cfg.count;
+    ctx->rtt_samples = calloc(cfg.count, sizeof(double));
+    ctx->out = out;
+
+    esp_ping_callbacks_t cbs = {
+        .cb_args = ctx,
+        .on_ping_success = on_ping_success,
+        .on_ping_timeout = on_ping_timeout,
+        .on_ping_end = on_ping_end,
     };
+    esp_ping_handle_t ping;
+    esp_ping_new_session(&cfg, &cbs, &ping);
+    esp_ping_start(ping);
+}
 
-    struct addrinfo *res = NULL;
-
+void ping_host(const char *host, netdiag_ping_result_t *out)
+{
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_RAW };
+    struct addrinfo *res;
     if (getaddrinfo(host, NULL, &hints, &res) != 0) {
-        ESP_LOGE(TAG,
-                 "DNS resolve failed for %s",
-                 host);
+        ESP_LOGE(TAG, "DNS resolve failed for %s", host);
         return;
     }
-
-    struct sockaddr_in *addr =
-        (struct sockaddr_in *)res->ai_addr;
-
     ip_addr_t target;
-
-    inet_addr_to_ip4addr(
-        ip_2_ip4(&target),
-        &addr->sin_addr);
-
+    struct in_addr addr4 = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    inet_addr_to_ip4addr(ip_2_ip4(&target), &addr4);
     target.type = IPADDR_TYPE_V4;
-
     freeaddrinfo(res);
 
     ping_target(host, target, out);

@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "connect.h"
+#include "diag_cmd.h"
 #include "rfc2544.h"
 #include "rfc2544_engine.h"
 #include "oam.h"
@@ -80,9 +81,7 @@ static void run_suite(void)
 
     ESP_LOGI(TAG, "=== RFC2544 suite starting (line rate %" PRIu32 " Mbps) ===", line_rate_bps / 1000000);
 
-    report.oam_triggered =
-        rfc2544_oam_trigger_remote_loopback();
-
+    report.oam_triggered = rfc2544_oam_trigger_remote_loopback();
     vTaskDelay(pdMS_TO_TICKS(RFC2544_OAM_SETTLE_MS));
 
     report.loopback_probe_ok = rfc2544_probe_loopback();
@@ -131,6 +130,13 @@ static void connect_event_handler(connect_event_t event, void *ctx)
     // has its own bounded rx_grace_ms and will finish on its own.
 }
 
+// Manual re-run trigger, independent of s_ran -- diag_cmd_run("rfc2544")
+// works whether or not the automatic first-LINK_UP run already fired.
+static void cmd_trigger(void *ctx)
+{
+    xSemaphoreGive(s_trigger);
+}
+
 void rfc2544_start(esp_eth_handle_t eth_handle)
 {
     s_eth_handle = eth_handle;
@@ -138,4 +144,5 @@ void rfc2544_start(esp_eth_handle_t eth_handle)
     ESP_ERROR_CHECK(rfc2544_engine_start(eth_handle));
     xTaskCreate(rfc2544_task, "rfc2544", 4096, NULL, 5, NULL);
     connect_register_event_cb(connect_event_handler, NULL);
+    diag_cmd_register("rfc2544", "Run the RFC2544 benchmark suite", cmd_trigger, NULL);
 }

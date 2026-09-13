@@ -6,12 +6,14 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 #include "connect.h"
+#include "diag_cmd.h"
 #include "netdiag.h"
 #include "netdiag_internal.h"
 #include "ping.h"
 #include "tcp.h"
 #include "stun.h"
 #include "ext_ip.h"
+#include "pmtud.h"
 
 static const char *TAG = "netdiag";
 
@@ -51,6 +53,13 @@ static void netdiag_log_report(const netdiag_report_t *r)
         ESP_LOGI(TAG, "  ext ip: v4=%s v6=%s", r->ext_ip.ipv4_ok ? r->ext_ip.ipv4 : "(failed)",
                  r->ext_ip.ipv6_ok ? r->ext_ip.ipv6 : "(failed)");
     }
+    //if (r->pmtud.ran) {
+    //    if (r->pmtud.ok) {
+    //        ESP_LOGI(TAG, "  pmtud: %u bytes", r->pmtud.pmtu);
+    //    } else {
+    //        ESP_LOGI(TAG, "  pmtud: FAILED (error %d)", r->pmtud.error);
+    //    }
+    //}
     ESP_LOGI(TAG, "=== end report (struct is %u bytes, BLE-ready) ===", (unsigned)sizeof(*r));
 }
 
@@ -92,6 +101,8 @@ static void netdiag_run_once(void)
     stun_udp_loss_probe(&report.stun);
 
     get_ext_ip(&report.ext_ip);
+
+    //pmtud_discover(&report.pmtud);
 
     s_report = report; // single writer, one-shot publish -- see netdiag.h
     netdiag_log_report(&report);
@@ -137,11 +148,17 @@ static void netdiag_task(void *arg)
 /* ============================================================
  * Public API
  * ============================================================ */
+static void cmd_trigger(void *ctx)
+{
+    xSemaphoreGive(s_trigger);
+}
+
 void netdiag_start(void)
 {
     s_trigger = xSemaphoreCreateBinary();
     xTaskCreate(netdiag_task, "netdiag", 8192, NULL, 5, NULL);
     connect_register_event_cb(connect_event_handler, NULL);
+    diag_cmd_register("netdiag", "Run the IP diagnostic pass (ping/TCP/STUN/PMTUD/ext-IP)", cmd_trigger, NULL);
     // If a lease is already held at registration time, the replay in
     // connect_register_event_cb() fires GOT_IP immediately, which
     // gives the semaphore right away and triggers an initial pass.

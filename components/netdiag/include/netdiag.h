@@ -43,6 +43,13 @@ typedef struct {
 } netdiag_ext_ip_result_t;
 
 typedef struct {
+    bool ran;
+    bool ok;
+    uint16_t pmtu; // discovered path MTU in bytes, valid only if ok
+    int error;     // errno captured at the point of failure; 0 if ok or not run
+} netdiag_pmtud_result_t;
+
+typedef struct {
     uint32_t uptime_s; // seconds since boot at the time this pass ran
     netdiag_ping_result_t ping_gw;
     netdiag_ping_result_t ping_1111;
@@ -50,6 +57,7 @@ typedef struct {
     netdiag_tcp_result_t tcp_google_80;
     netdiag_stun_result_t stun;
     netdiag_ext_ip_result_t ext_ip;
+    netdiag_pmtud_result_t pmtud;
 } netdiag_report_t;
 
 #pragma pack(pop)
@@ -69,7 +77,7 @@ const netdiag_report_t *netdiag_get_report(void);
  * Starts netdiag's event-driven diagnostic runner: subscribes to
  * connect's link/IP events and runs a full pass (ping to gateway,
  * 1.1.1.1, google.com; TCP connect to google.com:80; STUN loss/RTT
- * probe) every time a DHCPv4 lease is obtained -- never before,
+ * probe; PMTUD to 1.1.1.1) every time a DHCPv4 lease is obtained -- never before,
  * since these are all IP-dependent tests. A run already in progress
  * when link drops is not force-aborted (each sub-test has its own
  * bounded timeout and will finish on its own); a new run simply

@@ -1,4 +1,6 @@
 #pragma once
+#include <stdint.h>
+#include <stdbool.h>
 #include "esp_err.h"
 #include "esp_eth.h"
 #include "freertos/FreeRTOS.h"
@@ -18,6 +20,57 @@ typedef enum {
 } connect_event_t;
 
 typedef void (*connect_event_cb_t)(connect_event_t event, void *ctx);
+
+/**
+ * All the DHCPv4 options this project extracts, in one place --
+ * first of what's meant to become a family of these: DHCPv6,
+ * ICMPv6 RA, and PTP details are all planned to get their own
+ * equivalent struct alongside this one (see connect_get_dhcp_detail()
+ * below), each populated from wherever that protocol's handling
+ * already lives (RA/DHCPv6 in this same component; PTP in
+ * ptp_probe). This is just the first one.
+ *
+ * Beyond the named fields (parsed by lwIP's own DHCP client into
+ * its internal struct dhcp), raw_options captures literally every
+ * option seen while parsing an Offer/ACK, via lwIP's
+ * LWIP_HOOK_DHCP_PARSE_OPTION hook -- including vendor-specific
+ * options (43, 224-254) and anything else lwIP itself has no
+ * built-in use for. Deliberately NOT deduplicated against the named
+ * fields above: option 3 (Router) shows up both as .gateway AND as
+ * a raw_options entry, since "show me ALL of them" was the point.
+ */
+#define CONNECT_DHCP_MAX_OPTIONS   16 // generous headroom over what any real DHCP server sends
+#define CONNECT_DHCP_MAX_OPT_VALUE 32 // per-option value bytes kept; longer values are truncated (see .len)
+
+typedef struct {
+    uint8_t code;                              // DHCP option number, RFC 2132 / RFC 3442 / vendor-specific etc.
+    uint8_t len;                                // original on-wire length -- may exceed sizeof(value) if truncated
+    uint8_t value[CONNECT_DHCP_MAX_OPT_VALUE];  // first `len` (capped) bytes, raw -- not interpreted/typed here
+} connect_dhcp_raw_option_t;
+
+#pragma pack(push, 1)
+typedef struct {
+    bool valid;             // true once a lease has been obtained; cleared on link down
+    char ip[16];
+    char gateway[16];
+    char netmask[16];
+    char dns_main[16];      // empty string if the server didn't offer one
+    char dns_backup[16];    // empty string if the server didn't offer one
+    uint32_t lease_time_s;  // DHCP option 51 -- see the caveat in connect.c on where this comes from
+    uint32_t renew_time_s;  // T1, DHCP option 58
+    uint32_t rebind_time_s; // T2, DHCP option 59
+    uint8_t num_raw_options;
+    connect_dhcp_raw_option_t raw_options[CONNECT_DHCP_MAX_OPTIONS];
+} connect_dhcp_detail_t;
+#pragma pack(pop)
+
+/**
+ * Returns the most recently obtained DHCPv4 lease's details.
+ *
+ * ponytail: single writer (ip_event_handler), no lock -- same
+ * reasoning as netdiag_get_report() and friends.
+ */
+const connect_dhcp_detail_t *connect_get_dhcp_detail(void);
 
 /**
  * Registers a callback for link/IP transitions (fixed-size registry,
@@ -40,6 +93,17 @@ esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx);
  * inside it -- see board_eth_init() in main/, kept separate so it's
  * the only thing that needs to change when porting to a different
  * target (e.g. P4 -> S31).
+ *
+ * Also enables automatic light sleep and takes over the power
+ * policy: an ESP_PM_NO_LIGHT_SLEEP lock is held while link is up and
+ * released on link down, so the device powers down when idle and
+ * wakes back up on the next PHY poll or any other timer.
+ *
+ * ESP32-P4 only for now (CONFIG_IDF_TARGET_ESP32P4) -- compiled out
+ * entirely on ESP32-S3+W5500 until the wake-on-link-detect mechanism
+ * (which assumes the link-poll timer behavior of esp_eth's internal-
+ * EMAC path) has been verified against real S3+W5500 hardware. No
+ * power-save behavior at all on S3 until then, not a broken one.
  */
 esp_err_t connect_start(esp_eth_handle_t eth_handle);
 
