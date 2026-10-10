@@ -81,6 +81,8 @@ static void process_lldpdu(const uint8_t *buf, int len)
 
 static void lldp_rx_task(void *arg)
 {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
     int fd = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
     if (fd < 0) {
         ESP_LOGE(TAG, "L2TAP open (RX) failed: %s", strerror(errno));
@@ -110,6 +112,8 @@ static void lldp_rx_task(void *arg)
 
 static void lldp_tx_task(void *arg)
 {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
     esp_eth_handle_t eth_handle = (esp_eth_handle_t)arg;
     uint8_t our_mac[6];
     esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, our_mac);
@@ -168,6 +172,7 @@ static void lldp_tx_task(void *arg)
  * ============================================================ */
 static TaskHandle_t s_rx_task = NULL;
 static TaskHandle_t s_tx_task = NULL;
+static bool s_tasks_started = false;
 
 static void connect_event_handler(connect_event_t event, void *ctx)
 {
@@ -176,34 +181,55 @@ static void connect_event_handler(connect_event_t event, void *ctx)
     switch (event) {
         case CONNECT_EVENT_LINK_UP:
             ESP_LOGI(TAG, "Link up -- resuming LLDP");
-            if (s_rx_task) vTaskResume(s_rx_task);
-            if (s_tx_task) vTaskResume(s_tx_task);
+            if (!s_tasks_started) {
+                xTaskNotifyGive(s_rx_task);
+                xTaskNotifyGive(s_tx_task);
+                s_tasks_started = true;
+            } else {
+                vTaskResume(s_rx_task);
+                vTaskResume(s_tx_task);
+            }
             break;
         case CONNECT_EVENT_LINK_DOWN:
             ESP_LOGI(TAG, "Link down -- pausing LLDP");
-            if (s_rx_task) vTaskSuspend(s_rx_task);
-            if (s_tx_task) vTaskSuspend(s_tx_task);
+            if (s_tasks_started) {
+                vTaskSuspend(s_rx_task);
+                vTaskSuspend(s_tx_task);
+            }
             break;
         default:
             break;
     }
 }
 
-void lldp_start(esp_eth_handle_t eth_handle)
+esp_err_t lldp_start(esp_eth_handle_t eth_handle)
 {
-    ESP_ERROR_CHECK(esp_vfs_l2tap_intf_register(NULL)); // default path /dev/net/tap
+    esp_err_t err = esp_vfs_l2tap_intf_register(NULL); // default path /dev/net/tap
+    if (err != ESP_OK) return err;
 
     bool enable = true;
-    ESP_ERROR_CHECK(esp_eth_ioctl(eth_handle, ETH_CMD_S_ALL_MULTICAST, &enable));
+    err = esp_eth_ioctl(eth_handle, ETH_CMD_S_ALL_MULTICAST, &enable);
+    if (err != ESP_OK) return err;
 
-    // Created suspended -- both tasks are resumed on LINK_UP below.
-    // Suspending happens here, before connect_register_event_cb(),
-    // so there's no race against a replayed LINK_UP resuming a task
-    // that isn't actually suspended yet.
-    xTaskCreate(lldp_rx_task, "lldp_rx", 4096, NULL, 5, &s_rx_task);
-    xTaskCreate(lldp_tx_task, "lldp_tx", 4096, (void *)eth_handle, 5, &s_tx_task);
-    vTaskSuspend(s_rx_task);
-    vTaskSuspend(s_tx_task);
+    if (xTaskCreate(lldp_rx_task, "lldp_rx", 4096, NULL, 5, &s_rx_task) != pdPASS) {
+        s_rx_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(lldp_tx_task, "lldp_tx", 4096, (void *)eth_handle, 5, &s_tx_task) != pdPASS) {
+        vTaskDelete(s_rx_task);
+        s_rx_task = NULL;
+        s_tx_task = NULL;
+        return ESP_ERR_NO_MEM;
+    }
 
-    connect_register_event_cb(connect_event_handler, NULL);
+    s_tasks_started = false;
+    err = connect_register_event_cb(connect_event_handler, NULL);
+    if (err != ESP_OK) {
+        vTaskDelete(s_rx_task);
+        vTaskDelete(s_tx_task);
+        s_rx_task = NULL;
+        s_tx_task = NULL;
+        return err;
+    }
+    return ESP_OK;
 }

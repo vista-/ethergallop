@@ -104,6 +104,7 @@ esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx);
  * (which assumes the link-poll timer behavior of esp_eth's internal-
  * EMAC path) has been verified against real S3+W5500 hardware. No
  * power-save behavior at all on S3 until then, not a broken one.
+ * Returns ESP_ERR_NO_MEM if its event group or RA task cannot be created.
  */
 esp_err_t connect_start(esp_eth_handle_t eth_handle);
 

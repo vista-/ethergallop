@@ -153,13 +153,37 @@ static void cmd_trigger(void *ctx)
     xSemaphoreGive(s_trigger);
 }
 
-void netdiag_start(void)
+esp_err_t netdiag_start(void)
 {
     s_trigger = xSemaphoreCreateBinary();
-    xTaskCreate(netdiag_task, "netdiag", 8192, NULL, 5, NULL);
-    connect_register_event_cb(connect_event_handler, NULL);
-    diag_cmd_register("netdiag", "Run the IP diagnostic pass (ping/TCP/STUN/PMTUD/ext-IP)", cmd_trigger, NULL);
+    if (!s_trigger) return ESP_ERR_NO_MEM;
+
+    TaskHandle_t task;
+    if (xTaskCreate(netdiag_task, "netdiag", 8192, NULL, 5, &task) != pdPASS) {
+        vSemaphoreDelete(s_trigger);
+        s_trigger = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = diag_cmd_register("netdiag", "Run the IP diagnostic pass (ping/TCP/STUN/PMTUD/ext-IP)", cmd_trigger, NULL);
+    if (err != ESP_OK) {
+        vTaskDelete(task);
+        vSemaphoreDelete(s_trigger);
+        s_trigger = NULL;
+        return err;
+    }
+
+    err = connect_register_event_cb(connect_event_handler, NULL);
+    if (err != ESP_OK) {
+        esp_err_t unregister_err = diag_cmd_unregister("netdiag");
+        if (unregister_err != ESP_OK) ESP_LOGE(TAG, "Failed to remove netdiag command: %s", esp_err_to_name(unregister_err));
+        vTaskDelete(task);
+        vSemaphoreDelete(s_trigger);
+        s_trigger = NULL;
+        return err;
+    }
     // If a lease is already held at registration time, the replay in
     // connect_register_event_cb() fires GOT_IP immediately, which
     // gives the semaphore right away and triggers an initial pass.
+    return ESP_OK;
 }

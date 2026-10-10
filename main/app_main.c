@@ -17,7 +17,7 @@ void app_main(void)
     // LLDP and RFC2544 are link-layer only -- neither waits for or
     // needs IP, so both start right away rather than after a lease
     // is obtained.
-    lldp_start(eth_handle);
+    ESP_ERROR_CHECK(lldp_start(eth_handle));
     rfc2544_start(eth_handle);
 
     // On-demand PTP presence check -- waits for GOT_IP itself (see
@@ -31,7 +31,7 @@ void app_main(void)
 
     // Event-driven: runs its first pass once GOT_IP fires, and again
     // on every subsequent lease after a link flap. Doesn't block.
-    netdiag_start();
+    ESP_ERROR_CHECK(netdiag_start());
 
     // On-demand SFP DOM/DDM query -- no auto-trigger (see sfp_dom.h),
     // only reachable via `run sfp`. GPIOs are placeholders: update

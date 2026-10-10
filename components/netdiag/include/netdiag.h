@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -83,9 +84,10 @@ const netdiag_report_t *netdiag_get_report(void);
  * bounded timeout and will finish on its own); a new run simply
  * won't start again until GOT_IP fires again after the next LINK_UP.
  *
- * Call once, after connect_start(). Does not block.
+ * Call once, after connect_start(). Does not block. Returns an error
+ * if its semaphore, task, command, or connect-event registration fails.
  */
-void netdiag_start(void);
+esp_err_t netdiag_start(void);
 
 #ifdef __cplusplus
 }

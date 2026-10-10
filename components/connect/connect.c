@@ -40,6 +40,7 @@ static cb_slot_t s_cbs[MAX_CONNECT_CBS];
 static bool s_link_up = false;
 static bool s_have_ip = false;
 static TaskHandle_t s_ra_task = NULL;
+static bool s_ra_task_started = false;
 static connect_dhcp_detail_t s_dhcp_detail;
 
 const connect_dhcp_detail_t *connect_get_dhcp_detail(void)
@@ -115,7 +116,14 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         // would still be sitting there when lwip_dhcp_on_extra_option()
         // starts appending the new ones on top.
         s_dhcp_detail.num_raw_options = 0;
-        if (s_ra_task) vTaskResume(s_ra_task);
+        if (s_ra_task) {
+            if (!s_ra_task_started) {
+                xTaskNotifyGive(s_ra_task);
+                s_ra_task_started = true;
+            } else {
+                vTaskResume(s_ra_task);
+            }
+        }
 #if CONFIG_IDF_TARGET_ESP32P4
         esp_pm_lock_acquire(s_pm_lock);
 #endif
@@ -125,7 +133,8 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         s_link_up = false;
         s_have_ip = false; // addressing is no longer considered valid once the link drops
         s_dhcp_detail.valid = false;
-        if (s_ra_task) vTaskSuspend(s_ra_task);
+        xEventGroupClearBits(s_evt, BIT_GOT_IP);
+        if (s_ra_task && s_ra_task_started) vTaskSuspend(s_ra_task);
 #if CONFIG_IDF_TARGET_ESP32P4
         esp_pm_lock_release(s_pm_lock);
 #endif
@@ -350,6 +359,8 @@ static void dhcp6_solicit_rapid_commit(const uint8_t *mac)
  * ============================================================ */
 static void ra_task(void *arg)
 {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
     esp_eth_handle_t eth_handle = (esp_eth_handle_t)arg;
     uint8_t our_mac[6];
     esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, our_mac);
@@ -392,6 +403,7 @@ static void ra_task(void *arg)
 esp_err_t connect_start(esp_eth_handle_t eth_handle)
 {
     s_evt = xEventGroupCreate();
+    if (!s_evt) return ESP_ERR_NO_MEM;
 
 #if CONFIG_IDF_TARGET_ESP32P4
     // esp_pm_configure() requires min_freq_mhz == XTAL freq whenever
@@ -407,20 +419,43 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
     ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "eth_link", &s_pm_lock));
 #endif
 
-    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler, NULL));
+    esp_err_t err = esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler, NULL);
+    if (err != ESP_OK) goto fail;
 
-    // Create suspended so there's no window where it could run before
-    // link is actually up -- resumed by eth_event_handler above once
-    // ETHERNET_EVENT_CONNECTED fires. Handlers are registered before
-    // esp_eth_start() below so that event can't be missed.
-    xTaskCreate(ra_task, "ra", 4096, (void *)eth_handle, 5, &s_ra_task);
-    vTaskSuspend(s_ra_task);
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler, NULL);
+    if (err != ESP_OK) {
+        esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
+        goto fail;
+    }
 
-    esp_err_t err = esp_eth_start(eth_handle);
-    if (err != ESP_OK) return err;
+    s_ra_task_started = false;
+    if (xTaskCreate(ra_task, "ra", 4096, (void *)eth_handle, 5, &s_ra_task) != pdPASS) {
+        s_ra_task = NULL;
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
+        esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
+        err = ESP_ERR_NO_MEM;
+        goto fail;
+    }
+
+    err = esp_eth_start(eth_handle);
+    if (err != ESP_OK) {
+        vTaskDelete(s_ra_task);
+        s_ra_task = NULL;
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
+        esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
+        goto fail;
+    }
 
     return ESP_OK;
+
+fail:
+    vEventGroupDelete(s_evt);
+    s_evt = NULL;
+#if CONFIG_IDF_TARGET_ESP32P4
+    esp_pm_lock_delete(s_pm_lock);
+    s_pm_lock = NULL;
+#endif
+    return err;
 }
 
 esp_err_t connect_wait_for_ip(TickType_t timeout)

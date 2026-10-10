@@ -24,6 +24,9 @@ typedef void (*diag_cmd_fn_t)(void *ctx);
  */
 esp_err_t diag_cmd_register(const char *name, const char *description, diag_cmd_fn_t fn, void *ctx);
 
+/** Removes a previously registered command; returns ESP_ERR_NOT_FOUND if absent. */
+esp_err_t diag_cmd_unregister(const char *name);
+
 /**
  * Runs the named command. What "running" means is entirely up to
  * the component that registered it -- for every diagnostic

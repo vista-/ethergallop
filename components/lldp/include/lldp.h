@@ -1,4 +1,5 @@
 #pragma once
+#include "esp_err.h"
 #include "esp_eth.h"
 
 #ifdef __cplusplus
@@ -14,8 +15,9 @@ extern "C" {
  *
  * Call after the interface is up (i.e. after connect_start()) --
  * this registers its own L2 TAP file descriptors against it.
+ * Returns an error if setup, task creation, or event registration fails.
  */
-void lldp_start(esp_eth_handle_t eth_handle);
+esp_err_t lldp_start(esp_eth_handle_t eth_handle);
 
 #ifdef __cplusplus
 }

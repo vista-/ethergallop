@@ -30,6 +30,17 @@ esp_err_t diag_cmd_register(const char *name, const char *description, diag_cmd_
     return ESP_ERR_NO_MEM;
 }
 
+esp_err_t diag_cmd_unregister(const char *name)
+{
+    for (int i = 0; i < DIAG_CMD_MAX_COMMANDS; i++) {
+        if (s_cmds[i].used && strcmp(s_cmds[i].name, name) == 0) {
+            memset(&s_cmds[i], 0, sizeof(s_cmds[i]));
+            return ESP_OK;
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t diag_cmd_run(const char *name)
 {
     for (int i = 0; i < DIAG_CMD_MAX_COMMANDS; i++) {
