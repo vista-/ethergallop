@@ -42,10 +42,28 @@ static bool s_have_ip = false;
 static TaskHandle_t s_ra_task = NULL;
 static bool s_ra_task_started = false;
 static connect_dhcp_detail_t s_dhcp_detail;
+static portMUX_TYPE s_dhcp_detail_mux = portMUX_INITIALIZER_UNLOCKED;
 
 const connect_dhcp_detail_t *connect_get_dhcp_detail(void)
 {
     return &s_dhcp_detail;
+}
+
+void connect_copy_dhcp_detail(connect_dhcp_detail_t *detail)
+{
+    if (!detail) return;
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    *detail = s_dhcp_detail;
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+}
+
+void connect_copy_report_state(bool *link_up, bool *have_ip, connect_dhcp_detail_t *detail)
+{
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    if (link_up) *link_up = s_link_up;
+    if (have_ip) *have_ip = s_have_ip;
+    if (detail) *detail = s_dhcp_detail;
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
 }
 
 /* ============================================================
@@ -87,8 +105,14 @@ esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx)
             s_cbs[i].used = true;
             // Replay current state so a late-registering subscriber
             // doesn't miss a transition that already happened.
-            if (s_link_up) cb(CONNECT_EVENT_LINK_UP, ctx);
-            if (s_have_ip) cb(CONNECT_EVENT_GOT_IP, ctx);
+            bool link_up;
+            bool have_ip;
+            portENTER_CRITICAL(&s_dhcp_detail_mux);
+            link_up = s_link_up;
+            have_ip = s_have_ip;
+            portEXIT_CRITICAL(&s_dhcp_detail_mux);
+            if (link_up) cb(CONNECT_EVENT_LINK_UP, ctx);
+            if (have_ip) cb(CONNECT_EVENT_GOT_IP, ctx);
             return ESP_OK;
         }
     }
@@ -110,12 +134,18 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         ESP_LOGI(TAG, "Link UP: %s Mbps, %s duplex",
                  speed == ETH_SPEED_100M ? "100" : "10",
                  duplex == ETH_DUPLEX_FULL ? "Full" : "Half");
-        s_link_up = true;
         // Fresh slate for the new DHCP negotiation this link-up will
         // trigger -- otherwise raw_options from a previous connection
         // would still be sitting there when lwip_dhcp_on_extra_option()
         // starts appending the new ones on top.
+        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        s_link_up = true;
+        s_have_ip = false;
+        s_dhcp_detail.valid = false;
         s_dhcp_detail.num_raw_options = 0;
+        s_dhcp_detail.capport_option_present = false;
+        s_dhcp_detail.capport_option_captive = false;
+        portEXIT_CRITICAL(&s_dhcp_detail_mux);
         if (s_ra_task) {
             if (!s_ra_task_started) {
                 xTaskNotifyGive(s_ra_task);
@@ -130,9 +160,11 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         dispatch_event(CONNECT_EVENT_LINK_UP);
     } else if (id == ETHERNET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "Link DOWN");
+        portENTER_CRITICAL(&s_dhcp_detail_mux);
         s_link_up = false;
         s_have_ip = false; // addressing is no longer considered valid once the link drops
-        s_dhcp_detail.valid = false;
+        memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
+        portEXIT_CRITICAL(&s_dhcp_detail_mux);
         xEventGroupClearBits(s_evt, BIT_GOT_IP);
         if (s_ra_task && s_ra_task_started) vTaskSuspend(s_ra_task);
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -152,23 +184,39 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
 // vendor-specific options (43, 224-254) that nothing else in this
 // codebase would otherwise ever see.
 //
-// Runs on whichever task lwIP processes the incoming DHCP packet on
-// (not necessarily the same task as ip_event_handler below) --
-// writing into s_dhcp_detail here and reading it again in
-// ip_event_handler is safe without a lock because GOT_IP always
-// fires strictly after option parsing finishes for that packet, and
-// posting that event through esp_event's queue is itself a
-// synchronization point.
+// Runs on whichever task lwIP processes the incoming DHCP packet on.
 void lwip_dhcp_on_extra_option(struct dhcp *dhcp, uint8_t state, uint8_t option, uint8_t len,
                                 struct pbuf *p, uint16_t offset)
 {
-    if (s_dhcp_detail.num_raw_options >= CONNECT_DHCP_MAX_OPTIONS) return; // cap hit -- see the define's comment
+    static const char unrestricted[] = "urn:ietf:params:capport:unrestricted";
+    uint8_t value[CONNECT_DHCP_MAX_OPT_VALUE] = {0};
+    uint16_t copy_len = len < CONNECT_DHCP_MAX_OPT_VALUE ? len : CONNECT_DHCP_MAX_OPT_VALUE;
+    pbuf_copy_partial(p, value, copy_len, offset);
+
+    bool capport_captive = false;
+    if (option == 114) {
+        bool is_unrestricted =
+            len == sizeof(unrestricted) - 1 &&
+            copy_len == len &&
+            memcmp(value, unrestricted, len) == 0;
+        capport_captive = !is_unrestricted;
+    }
+
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    if (option == 114) {
+        s_dhcp_detail.capport_option_present = true;
+        if (capport_captive) s_dhcp_detail.capport_option_captive = true;
+    }
+    if (s_dhcp_detail.num_raw_options >= CONNECT_DHCP_MAX_OPTIONS) {
+        portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        return;
+    }
 
     connect_dhcp_raw_option_t *entry = &s_dhcp_detail.raw_options[s_dhcp_detail.num_raw_options++];
     entry->code = option;
     entry->len = len; // original on-wire length, even if the copy below is truncated
-    uint16_t copy_len = len < CONNECT_DHCP_MAX_OPT_VALUE ? len : CONNECT_DHCP_MAX_OPT_VALUE;
-    pbuf_copy_partial(p, entry->value, copy_len, offset);
+    memcpy(entry->value, value, copy_len);
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
 }
 
 static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
@@ -207,24 +255,22 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             detail.rebind_time_s = dhcp->offered_t2_rebind;
         }
 
+        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        // Preserve options captured by lwIP while the DHCP packet was parsed.
+        detail.capport_option_present = s_dhcp_detail.capport_option_present;
+        detail.capport_option_captive = s_dhcp_detail.capport_option_captive;
+        detail.num_raw_options = s_dhcp_detail.num_raw_options;
+        memcpy(detail.raw_options, s_dhcp_detail.raw_options, sizeof(detail.raw_options));
+        s_dhcp_detail = detail;
+        s_have_ip = true;
+        portEXIT_CRITICAL(&s_dhcp_detail_mux);
         ESP_LOGI(TAG, "DHCPv4 lease: IP=%s GW=%s MASK=%s DNS=%s/%s "
                       "lease=%" PRIu32 "s renew=%" PRIu32 "s rebind=%" PRIu32 "s (%u raw options captured)",
                  detail.ip, detail.gateway, detail.netmask,
                  detail.dns_main[0] ? detail.dns_main : "(none)",
                  detail.dns_backup[0] ? detail.dns_backup : "(none)",
                  detail.lease_time_s, detail.renew_time_s, detail.rebind_time_s,
-                 s_dhcp_detail.num_raw_options);
-
-        // lwip_dhcp_on_extra_option() already wrote raw_options
-        // directly into s_dhcp_detail while this packet was being
-        // parsed (before this handler even ran) -- carry that
-        // forward into `detail` instead of overwriting it with the
-        // fresh (empty) one below.
-        detail.num_raw_options = s_dhcp_detail.num_raw_options;
-        memcpy(detail.raw_options, s_dhcp_detail.raw_options, sizeof(detail.raw_options));
-
-        s_dhcp_detail = detail; // single writer, one-shot publish -- see connect.h
-        s_have_ip = true;
+                 detail.num_raw_options);
         xEventGroupSetBits(s_evt, BIT_GOT_IP);
         dispatch_event(CONNECT_EVENT_GOT_IP);
     }

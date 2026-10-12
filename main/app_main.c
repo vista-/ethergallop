@@ -7,6 +7,9 @@
 #include "sfp_dom.h"
 #include "display_ui.h"
 #include "diag_console.h"
+#if CONFIG_IDF_TARGET_ESP32S3
+#include "ble_gatt.h"
+#endif
 
 void app_main(void)
 {
@@ -32,6 +35,10 @@ void app_main(void)
     // Event-driven: runs its first pass once GOT_IP fires, and again
     // on every subsequent lease after a link flap. Doesn't block.
     ESP_ERROR_CHECK(netdiag_start());
+
+#if CONFIG_IDF_TARGET_ESP32S3
+    ESP_ERROR_CHECK(ble_gatt_start());
+#endif
 
     // On-demand SFP DOM/DDM query -- no auto-trigger (see sfp_dom.h),
     // only reachable via `run sfp`. GPIOs are placeholders: update

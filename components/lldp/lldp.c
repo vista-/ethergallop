@@ -5,6 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_eth.h"
 #include "lwip/prot/ethernet.h"
 #include "esp_vfs_l2tap.h"
@@ -14,11 +15,88 @@
 #include "lldp.h"
 
 static const char *TAG = "lldp";
+static int s_l2tap_fd = -1;
+static lldp_neighbor_t s_neighbor;
+static int64_t s_neighbor_expires_us;
+static portMUX_TYPE s_neighbor_mux = portMUX_INITIALIZER_UNLOCKED;
+static lldp_neighbor_cb_t s_neighbor_cb;
+static void *s_neighbor_cb_ctx;
+
+static void lldp_notify_neighbor_updated(void)
+{
+    lldp_neighbor_cb_t cb;
+    void *ctx;
+    portENTER_CRITICAL(&s_neighbor_mux);
+    cb = s_neighbor_cb;
+    ctx = s_neighbor_cb_ctx;
+    portEXIT_CRITICAL(&s_neighbor_mux);
+    if (cb) cb(ctx);
+}
+
+void lldp_copy_neighbor(lldp_neighbor_t *neighbor)
+{
+    if (!neighbor) return;
+    portENTER_CRITICAL(&s_neighbor_mux);
+    *neighbor = s_neighbor;
+    portEXIT_CRITICAL(&s_neighbor_mux);
+}
+
+esp_err_t lldp_register_neighbor_cb(lldp_neighbor_cb_t cb, void *ctx)
+{
+    if (!cb) return ESP_ERR_INVALID_ARG;
+    bool replay;
+    portENTER_CRITICAL(&s_neighbor_mux);
+    if (s_neighbor_cb) {
+        portEXIT_CRITICAL(&s_neighbor_mux);
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_neighbor_cb = cb;
+    s_neighbor_cb_ctx = ctx;
+    replay = s_neighbor.valid;
+    portEXIT_CRITICAL(&s_neighbor_mux);
+    if (replay) cb(ctx);
+    return ESP_OK;
+}
+
+static void lldp_clear_neighbor(void)
+{
+    bool changed;
+    portENTER_CRITICAL(&s_neighbor_mux);
+    changed = s_neighbor.valid;
+    memset(&s_neighbor, 0, sizeof(s_neighbor));
+    s_neighbor_expires_us = 0;
+    portEXIT_CRITICAL(&s_neighbor_mux);
+    if (changed) lldp_notify_neighbor_updated();
+}
+
+static void lldp_expiry_timer_cb(void *arg)
+{
+    bool expired = false;
+    int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&s_neighbor_mux);
+    if (s_neighbor.valid && now_us >= s_neighbor_expires_us) {
+        memset(&s_neighbor, 0, sizeof(s_neighbor));
+        s_neighbor_expires_us = 0;
+        expired = true;
+    }
+    portEXIT_CRITICAL(&s_neighbor_mux);
+    if (expired) lldp_notify_neighbor_updated();
+}
+
+static void lldp_publish_neighbor(const lldp_neighbor_t *neighbor)
+{
+    int64_t expires_us = esp_timer_get_time() + (int64_t)neighbor->ttl_s * 1000000;
+    portENTER_CRITICAL(&s_neighbor_mux);
+    s_neighbor = *neighbor;
+    s_neighbor_expires_us = expires_us;
+    portEXIT_CRITICAL(&s_neighbor_mux);
+    lldp_notify_neighbor_updated();
+}
 
 /* ============================================================
  * RX: TLV walk / parse
  * ============================================================ */
-static void parse_org_specific(const uint8_t *tlv, uint16_t tlv_len)
+static void parse_org_specific(const uint8_t *tlv, uint16_t tlv_len, lldp_neighbor_t *neighbor)
 {
     if (tlv_len < sizeof(lldp_org_specific_hdr_t)) return;
     const lldp_org_specific_hdr_t *org = (const lldp_org_specific_hdr_t *)tlv;
@@ -29,7 +107,9 @@ static void parse_org_specific(const uint8_t *tlv, uint16_t tlv_len)
 
     if (org->subtype == IEEE8021_SUBTYPE_PORT_VLAN_ID && body_len >= sizeof(ieee8021_port_vlan_id_t)) {
         const ieee8021_port_vlan_id_t *pvid_tlv = (const ieee8021_port_vlan_id_t *)body;
-        ESP_LOGI(TAG, "LLDP Native/Untagged VLAN (PVID): %u", ntohs(pvid_tlv->pvid));
+        neighbor->pvid = ntohs(pvid_tlv->pvid);
+        neighbor->pvid_present = true;
+        ESP_LOGI(TAG, "LLDP Native/Untagged VLAN (PVID): %u", neighbor->pvid);
     } else if (org->subtype == IEEE8021_SUBTYPE_VLAN_NAME && body_len >= sizeof(ieee8021_vlan_name_t)) {
         const ieee8021_vlan_name_t *vname = (const ieee8021_vlan_name_t *)body;
         char name[33] = {0};
@@ -41,6 +121,10 @@ static void parse_org_specific(const uint8_t *tlv, uint16_t tlv_len)
 
 static void process_lldpdu(const uint8_t *buf, int len)
 {
+    lldp_neighbor_t neighbor = {0};
+    bool have_chassis = false;
+    bool have_port = false;
+    bool have_ttl = false;
     net_tlv_reader_t r;
     net_tlv_reader_init(&r, buf, len, NET_TLV_FORMAT_LLDP);
 
@@ -49,32 +133,55 @@ static void process_lldpdu(const uint8_t *buf, int len)
         if (tlv.type == LLDP_TLV_END) break;
 
         switch (tlv.type) {
+            case LLDP_TLV_CHASSIS_ID:
+                have_chassis = tlv.length > 0;
+                break;
+            case LLDP_TLV_PORT_ID:
+                have_port = tlv.length > 0;
+                break;
+            case LLDP_TLV_TTL:
+                if (tlv.length == sizeof(uint16_t)) {
+                    uint16_t ttl;
+                    memcpy(&ttl, tlv.value, sizeof(ttl));
+                    neighbor.ttl_s = ntohs(ttl);
+                    have_ttl = true;
+                }
+                break;
             case LLDP_TLV_PORT_DESC: {
-                char desc[64] = {0};
-                int n = tlv.length < (int)sizeof(desc) - 1 ? tlv.length : (int)sizeof(desc) - 1;
-                memcpy(desc, tlv.value, n);
-                ESP_LOGI(TAG, "LLDP Port Description: %s", desc);
+                int n = tlv.length < sizeof(neighbor.port_description) - 1 ?
+                        tlv.length : sizeof(neighbor.port_description) - 1;
+                memcpy(neighbor.port_description, tlv.value, n);
+                ESP_LOGI(TAG, "LLDP Port Description: %s", neighbor.port_description);
                 break;
             }
             case LLDP_TLV_SYSTEM_NAME: {
-                char name[64] = {0};
-                int n = tlv.length < (int)sizeof(name) - 1 ? tlv.length : (int)sizeof(name) - 1;
-                memcpy(name, tlv.value, n);
-                ESP_LOGI(TAG, "LLDP System Name: %s", name);
+                int n = tlv.length < sizeof(neighbor.system_name) - 1 ?
+                        tlv.length : sizeof(neighbor.system_name) - 1;
+                memcpy(neighbor.system_name, tlv.value, n);
+                ESP_LOGI(TAG, "LLDP System Name: %s", neighbor.system_name);
                 break;
             }
             case LLDP_TLV_SYSTEM_DESC: {
-                char desc[128] = {0};
-                int n = tlv.length < (int)sizeof(desc) - 1 ? tlv.length : (int)sizeof(desc) - 1;
-                memcpy(desc, tlv.value, n);
-                ESP_LOGI(TAG, "LLDP System Description: %s", desc);
+                int n = tlv.length < sizeof(neighbor.system_description) - 1 ?
+                        tlv.length : sizeof(neighbor.system_description) - 1;
+                memcpy(neighbor.system_description, tlv.value, n);
+                ESP_LOGI(TAG, "LLDP System Description: %s", neighbor.system_description);
                 break;
             }
             case LLDP_TLV_ORG_SPECIFIC:
-                parse_org_specific(tlv.value, tlv.length);
+                parse_org_specific(tlv.value, tlv.length, &neighbor);
                 break;
             default:
                 break; // chassis ID, port ID, TTL, mgmt addr -- not requested
+        }
+    }
+
+    if (have_chassis && have_port && have_ttl) {
+        if (neighbor.ttl_s == 0) {
+            lldp_clear_neighbor();
+        } else {
+            neighbor.valid = true;
+            lldp_publish_neighbor(&neighbor);
         }
     }
 }
@@ -83,21 +190,10 @@ static void lldp_rx_task(void *arg)
 {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-    int fd = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
-    if (fd < 0) {
-        ESP_LOGE(TAG, "L2TAP open (RX) failed: %s", strerror(errno));
-        vTaskDelete(NULL);
-    }
-    const char *ifkey = "ETH_DEF";
-    ioctl(fd, L2TAP_S_INTF_DEVICE, ifkey);
-
-    uint16_t ethertype = LLDP_ETHERTYPE;
-    ioctl(fd, L2TAP_S_RCV_FILTER, &ethertype);
-
     uint8_t buf[512];
     ESP_LOGI(TAG, "Listening for LLDP frames...");
     for (;;) {
-        int n = read(fd, buf, sizeof(buf));
+        int n = read(s_l2tap_fd, buf, sizeof(buf));
         if (n > 14) {
             process_lldpdu(buf + 14, n - 14); // skip 14-byte Eth header
         }
@@ -117,13 +213,6 @@ static void lldp_tx_task(void *arg)
     esp_eth_handle_t eth_handle = (esp_eth_handle_t)arg;
     uint8_t our_mac[6];
     esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, our_mac);
-
-    int fd = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
-    if (fd < 0) {
-        ESP_LOGE(TAG, "L2TAP open (TX) failed: %s", strerror(errno));
-        vTaskDelete(NULL);
-    }
-    ioctl(fd, L2TAP_S_INTF_DEVICE, "ETH_DEF"); // no RCV_FILTER needed -- TX only
 
     /* Ethernet minimum frame is 60 bytes (excl. FCS); struct eth_hdr
      * is assumed tightly packed at 14 bytes -- verified at compile
@@ -159,7 +248,7 @@ static void lldp_tx_task(void *arg)
     int frame_len = total_len < 60 ? 60 : total_len; // pad to Ethernet minimum
 
     for (;;) {
-        int written = write(fd, frame, frame_len);
+        int written = write(s_l2tap_fd, frame, frame_len);
         if (written < 0) {
             ESP_LOGW(TAG, "LLDP TX failed: %s", strerror(errno));
         }
@@ -173,6 +262,7 @@ static void lldp_tx_task(void *arg)
 static TaskHandle_t s_rx_task = NULL;
 static TaskHandle_t s_tx_task = NULL;
 static bool s_tasks_started = false;
+static esp_timer_handle_t s_expiry_timer;
 
 static void connect_event_handler(connect_event_t event, void *ctx)
 {
@@ -192,6 +282,7 @@ static void connect_event_handler(connect_event_t event, void *ctx)
             break;
         case CONNECT_EVENT_LINK_DOWN:
             ESP_LOGI(TAG, "Link down -- pausing LLDP");
+            lldp_clear_neighbor();
             if (s_tasks_started) {
                 vTaskSuspend(s_rx_task);
                 vTaskSuspend(s_tx_task);
@@ -204,21 +295,65 @@ static void connect_event_handler(connect_event_t event, void *ctx)
 
 esp_err_t lldp_start(esp_eth_handle_t eth_handle)
 {
-    esp_err_t err = esp_vfs_l2tap_intf_register(NULL); // default path /dev/net/tap
+    const esp_timer_create_args_t expiry_timer_args = {
+        .callback = lldp_expiry_timer_cb,
+        .name = "lldp_expiry",
+    };
+    esp_err_t err = esp_timer_create(&expiry_timer_args, &s_expiry_timer);
     if (err != ESP_OK) return err;
+    err = esp_timer_start_periodic(s_expiry_timer, 1000000);
+    if (err != ESP_OK) return err;
+
+    err = esp_vfs_l2tap_intf_register(NULL); // default path /dev/net/tap
+    if (err != ESP_OK) return err;
+
+    s_l2tap_fd = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
+    if (s_l2tap_fd < 0) {
+        ESP_LOGE(TAG, "L2TAP open failed: %s", strerror(errno));
+        return ESP_FAIL;
+    }
+    if (ioctl(s_l2tap_fd, L2TAP_S_INTF_DEVICE, "ETH_DEF") < 0) {
+        ESP_LOGE(TAG, "L2TAP interface bind failed: %s", strerror(errno));
+        close(s_l2tap_fd);
+        s_l2tap_fd = -1;
+        return ESP_FAIL;
+    }
+    uint16_t ethertype = LLDP_ETHERTYPE;
+    if (ioctl(s_l2tap_fd, L2TAP_S_RCV_FILTER, &ethertype) < 0) {
+        ESP_LOGE(TAG, "L2TAP LLDP filter setup failed: %s", strerror(errno));
+        close(s_l2tap_fd);
+        s_l2tap_fd = -1;
+        return ESP_FAIL;
+    }
 
     bool enable = true;
     err = esp_eth_ioctl(eth_handle, ETH_CMD_S_ALL_MULTICAST, &enable);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        close(s_l2tap_fd);
+        s_l2tap_fd = -1;
+        return err;
+    }
+    // W5500 promiscuous mode clears MAC filtering so reserved LLDP multicast reaches L2 TAP.
+    bool promiscuous = true;
+    err = esp_eth_ioctl(eth_handle, ETH_CMD_S_PROMISCUOUS, &promiscuous);
+    if (err != ESP_OK) {
+        close(s_l2tap_fd);
+        s_l2tap_fd = -1;
+        return err;
+    }
 
     if (xTaskCreate(lldp_rx_task, "lldp_rx", 4096, NULL, 5, &s_rx_task) != pdPASS) {
         s_rx_task = NULL;
+        close(s_l2tap_fd);
+        s_l2tap_fd = -1;
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreate(lldp_tx_task, "lldp_tx", 4096, (void *)eth_handle, 5, &s_tx_task) != pdPASS) {
         vTaskDelete(s_rx_task);
         s_rx_task = NULL;
         s_tx_task = NULL;
+        close(s_l2tap_fd);
+        s_l2tap_fd = -1;
         return ESP_ERR_NO_MEM;
     }
 
@@ -229,6 +364,8 @@ esp_err_t lldp_start(esp_eth_handle_t eth_handle)
         vTaskDelete(s_tx_task);
         s_rx_task = NULL;
         s_tx_task = NULL;
+        close(s_l2tap_fd);
+        s_l2tap_fd = -1;
         return err;
     }
     return ESP_OK;

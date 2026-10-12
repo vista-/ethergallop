@@ -47,6 +47,9 @@ static void rx_task(void *arg)
     uint8_t buf[1600];
     for (;;) {
         int n = read(s_fd_rx, buf, sizeof(buf));
+        if (n < 0) {
+            continue;
+        }
         if (n < (int)(sizeof(struct eth_hdr) + sizeof(rfc2544_test_frame_hdr_t))) {
             continue;
         }
@@ -73,19 +76,28 @@ esp_err_t rfc2544_engine_start(esp_eth_handle_t eth_handle)
         ESP_LOGE(TAG, "L2TAP open (RX) failed: %s", strerror(errno));
         return ESP_FAIL;
     }
-    ioctl(s_fd_rx, L2TAP_S_INTF_DEVICE, "ETH_DEF");
-    uint16_t ethertype_filter = RFC2544_ETHERTYPE;
-    ioctl(s_fd_rx, L2TAP_S_RCV_FILTER, &ethertype_filter);
-
-    s_fd_tx = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
-    if (s_fd_tx < 0) {
-        ESP_LOGE(TAG, "L2TAP open (TX) failed: %s", strerror(errno));
+    if (ioctl(s_fd_rx, L2TAP_S_INTF_DEVICE, "ETH_DEF") < 0) {
+        ESP_LOGE(TAG, "L2TAP RX interface bind failed: %s", strerror(errno));
         close(s_fd_rx);
+        s_fd_rx = -1;
         return ESP_FAIL;
     }
-    ioctl(s_fd_tx, L2TAP_S_INTF_DEVICE, "ETH_DEF");
+    uint16_t ethertype_filter = RFC2544_ETHERTYPE;
+    if (ioctl(s_fd_rx, L2TAP_S_RCV_FILTER, &ethertype_filter) < 0) {
+        ESP_LOGE(TAG, "L2TAP RFC2544 filter setup failed: %s", strerror(errno));
+        close(s_fd_rx);
+        s_fd_rx = -1;
+        return ESP_FAIL;
+    }
+    s_fd_tx = s_fd_rx;
 
-    xTaskCreate(rx_task, "rfc2544_rx", 4096, NULL, 6, NULL);
+    BaseType_t rx_task_result = xTaskCreate(rx_task, "rfc2544_rx", 4096, NULL, 6, NULL);
+    if (rx_task_result != pdPASS) {
+        ESP_LOGE(TAG, "RFC2544 RX task creation failed");
+        close(s_fd_rx);
+        s_fd_rx = s_fd_tx = -1;
+        return ESP_ERR_NO_MEM;
+    }
     return ESP_OK;
 }
 

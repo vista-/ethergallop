@@ -59,6 +59,8 @@ typedef struct {
     uint32_t lease_time_s;  // DHCP option 51 -- see the caveat in connect.c on where this comes from
     uint32_t renew_time_s;  // T1, DHCP option 58
     uint32_t rebind_time_s; // T2, DHCP option 59
+    bool capport_option_present;
+    bool capport_option_captive; // present and not the unrestricted URN
     uint8_t num_raw_options;
     connect_dhcp_raw_option_t raw_options[CONNECT_DHCP_MAX_OPTIONS];
 } connect_dhcp_detail_t;
@@ -71,6 +73,8 @@ typedef struct {
  * reasoning as netdiag_get_report() and friends.
  */
 const connect_dhcp_detail_t *connect_get_dhcp_detail(void);
+void connect_copy_dhcp_detail(connect_dhcp_detail_t *detail);
+void connect_copy_report_state(bool *link_up, bool *have_ip, connect_dhcp_detail_t *detail);
 
 /**
  * Registers a callback for link/IP transitions (fixed-size registry,

@@ -5,6 +5,7 @@ if(target STREQUAL "esp32p4")
 elseif(target STREQUAL "esp32s3")
     set(board_eth_src "board_eth_init_esp32s3_w5500.c")
     set(board_eth_requires "espressif__w5500")
+    set(ble_requires "ble_gatt")
 else()
     message(FATAL_ERROR "netdbg: no board_eth_init implementation for this target -- "
                          "add one alongside board_eth_init_esp32p4.c/board_eth_init_esp32s3_w5500.c")
@@ -13,5 +14,9 @@ endif()
 idf_component_register(
     SRCS "app_main.c" "${board_eth_src}"
     INCLUDE_DIRS "."
-    PRIV_REQUIRES connect lldp netdiag rfc2544 ptp_probe sfp_dom display_ui diag_console esp_eth "${board_eth_requires}"
+    PRIV_REQUIRES connect lldp netdiag rfc2544 ptp_probe sfp_dom display_ui diag_console esp_eth "${board_eth_requires}" ${ble_requires}
 )
+
+idf_component_get_property(lwip lwip COMPONENT_LIB)
+target_compile_options(${lwip} PRIVATE "-I${PROJECT_DIR}/main")
+target_compile_definitions(${lwip} PRIVATE "-DESP_IDF_LWIP_HOOK_FILENAME=\"lwip_hook_compat.h\"")

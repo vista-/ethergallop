@@ -1,0 +1,1036 @@
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
+#include "ble_gatt.h"
+#include "connect.h"
+#include "diag_cmd.h"
+#include "lldp.h"
+#include "netdiag.h"
+#include "cJSON.h"
+#include "esp_log.h"
+#include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "host/ble_hs.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "host/ble_store.h"
+#include "host/ble_uuid.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "services/gap/ble_svc_gap.h"
+#include "services/gatt/ble_svc_gatt.h"
+#include "store/config/ble_store_config.h"
+#include "os/os_mbuf.h"
+
+#define REPORT_JSON_MAX 8192
+#define CHUNK_HEADER_SIZE 12
+#define CONTROL_REQUEST_SIZE 6
+#define BLE_SHARED_PASSKEY 123456
+
+void ble_store_config_init(void);
+
+static const char *TAG = "ble_gatt";
+static const ble_uuid128_t s_service_uuid =
+    BLE_UUID128_INIT(0x01, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
+                     0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
+static const ble_uuid128_t s_report_uuid =
+    BLE_UUID128_INIT(0x02, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
+                     0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
+static const ble_uuid128_t s_command_uuid =
+    BLE_UUID128_INIT(0x03, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
+                     0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
+static const ble_uuid128_t s_control_uuid =
+    BLE_UUID128_INIT(0x04, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
+                     0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
+
+typedef enum {
+    BLE_EVENT_LINK_UP,
+    BLE_EVENT_LINK_DOWN,
+    BLE_EVENT_GOT_IP,
+    BLE_EVENT_NETDIAG,
+    BLE_EVENT_LLDP,
+    BLE_EVENT_REFRESH,
+    BLE_EVENT_CHUNK,
+} ble_event_type_t;
+
+typedef struct {
+    ble_event_type_t type;
+    uint32_t revision;
+    uint16_t index;
+    uint16_t conn_handle;
+} ble_event_t;
+
+static QueueHandle_t s_event_queue;
+static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t s_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t s_authenticated_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t s_report_value_handle;
+static bool s_subscribed;
+static bool s_authenticated;
+static portMUX_TYPE s_ble_state_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_report_mutex;
+static char s_report_json[REPORT_JSON_MAX];
+static char s_report_data[REPORT_JSON_MAX];
+static char s_previous_data[REPORT_JSON_MAX];
+static size_t s_report_len;
+static uint32_t s_revision;
+static bool s_have_netdiag;
+
+static int report_access(uint16_t conn_handle, uint16_t attr_handle,
+                         struct ble_gatt_access_ctxt *ctxt, void *arg);
+static int command_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg);
+static int control_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg);
+static void put_u16_le(uint8_t *dst, uint16_t value);
+static void put_u32_le(uint8_t *dst, uint32_t value);
+
+static const struct ble_gatt_chr_def s_characteristics[] = {
+    {
+        .uuid = &s_report_uuid.u,
+        .access_cb = report_access,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                 BLE_GATT_CHR_F_READ_AUTHEN | BLE_GATT_CHR_F_NOTIFY,
+        .val_handle = &s_report_value_handle,
+    },
+    {
+        .uuid = &s_command_uuid.u,
+        .access_cb = command_access,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                 BLE_GATT_CHR_F_WRITE_AUTHEN,
+    },
+    {
+        .uuid = &s_control_uuid.u,
+        .access_cb = control_access,
+        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                 BLE_GATT_CHR_F_WRITE_AUTHEN,
+    },
+    {0},
+};
+
+static const struct ble_gatt_svc_def s_services[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &s_service_uuid.u,
+        .characteristics = s_characteristics,
+    },
+    {0},
+};
+
+static bool add_number(cJSON *object, const char *key, double value)
+{
+    return cJSON_AddNumberToObject(object, key, value) != NULL;
+}
+
+static bool add_bool(cJSON *object, const char *key, bool value)
+{
+    return cJSON_AddBoolToObject(object, key, value) != NULL;
+}
+
+static bool add_string(cJSON *object, const char *key, const char *value)
+{
+    return cJSON_AddStringToObject(object, key, value) != NULL;
+}
+
+static bool add_ping(cJSON *parent, const char *key, const netdiag_ping_result_t *result)
+{
+    cJSON *object = cJSON_CreateObject();
+    if (!object) return false;
+    if (!add_bool(object, "ran", result->ran) ||
+        !add_number(object, "sent", result->sent) ||
+        !add_number(object, "received", result->received) ||
+        !add_number(object, "lossPct", result->loss_pct) ||
+        !add_number(object, "rttMinMs", result->rtt_min_ms) ||
+        !add_number(object, "rttAvgMs", result->rtt_avg_ms) ||
+        !add_number(object, "rttMaxMs", result->rtt_max_ms) ||
+        !add_number(object, "jitterMs", result->jitter_ms) ||
+        !cJSON_AddItemToObject(parent, key, object)) {
+        cJSON_Delete(object);
+        return false;
+    }
+    return true;
+}
+
+static bool add_dhcp(cJSON *parent, const connect_dhcp_detail_t *dhcp)
+{
+    cJSON *object = cJSON_CreateObject();
+    cJSON *options = cJSON_CreateArray();
+    if (!object || !options) {
+        cJSON_Delete(object);
+        cJSON_Delete(options);
+        return false;
+    }
+
+    bool ok = add_bool(object, "valid", dhcp->valid) &&
+              add_string(object, "ip", dhcp->ip) &&
+              add_string(object, "gateway", dhcp->gateway) &&
+              add_string(object, "netmask", dhcp->netmask) &&
+              add_string(object, "dnsMain", dhcp->dns_main) &&
+              add_string(object, "dnsBackup", dhcp->dns_backup) &&
+              add_number(object, "leaseTimeS", dhcp->lease_time_s) &&
+              add_number(object, "renewTimeS", dhcp->renew_time_s) &&
+              add_number(object, "rebindTimeS", dhcp->rebind_time_s) &&
+              add_bool(object, "capportOptionPresent", dhcp->capport_option_present) &&
+              add_bool(object, "capportOptionCaptive", dhcp->capport_option_captive);
+    uint8_t option_count = dhcp->num_raw_options < CONNECT_DHCP_MAX_OPTIONS ?
+                           dhcp->num_raw_options : CONNECT_DHCP_MAX_OPTIONS;
+    for (uint8_t i = 0; ok && i < option_count; i++) {
+        const connect_dhcp_raw_option_t *raw = &dhcp->raw_options[i];
+        size_t copied = raw->len < sizeof(raw->value) ? raw->len : sizeof(raw->value);
+        char hex[CONNECT_DHCP_MAX_OPT_VALUE * 2 + 1];
+        for (size_t j = 0; j < copied; j++) {
+            snprintf(hex + j * 2, sizeof(hex) - j * 2, "%02x", raw->value[j]);
+        }
+        hex[copied * 2] = '\0';
+
+        cJSON *option = cJSON_CreateObject();
+        if (!option) {
+            ok = false;
+            break;
+        }
+        if (!add_number(option, "code", raw->code) ||
+            !add_number(option, "originalLength", raw->len) ||
+            !add_bool(option, "truncated", raw->len > sizeof(raw->value)) ||
+            !add_string(option, "valueHex", hex) ||
+            !cJSON_AddItemToArray(options, option)) {
+            cJSON_Delete(option);
+            ok = false;
+        }
+    }
+    if (ok) ok = cJSON_AddItemToObject(object, "rawOptions", options);
+    if (ok) options = NULL;
+    if (ok) ok = cJSON_AddItemToObject(parent, "dhcp", object);
+    if (!ok) {
+        cJSON_Delete(options);
+        cJSON_Delete(object);
+        return false;
+    }
+    return true;
+}
+
+static const char *captive_status_name(netdiag_captive_status_t status)
+{
+    switch (status) {
+        case NETDIAG_CAPTIVE_NOT_DETECTED: return "notDetected";
+        case NETDIAG_CAPTIVE_DETECTED: return "detected";
+        default: return "unknown";
+    }
+}
+
+static bool add_netdiag(cJSON *parent, const netdiag_report_t *report)
+{
+    cJSON *object = cJSON_CreateObject();
+    if (!object) return false;
+    if (!add_number(object, "uptimeS", report->uptime_s) ||
+        !add_string(object, "captivePortal", captive_status_name(report->captive_portal)) ||
+        !add_ping(object, "pingGateway", &report->ping_gw) ||
+        !add_ping(object, "ping1111", &report->ping_1111) ||
+        !add_ping(object, "pingGoogle", &report->ping_google)) {
+        cJSON_Delete(object);
+        return false;
+    }
+
+    cJSON *tcp = cJSON_CreateObject();
+    cJSON *stun = cJSON_CreateObject();
+    cJSON *ext_ip = cJSON_CreateObject();
+    cJSON *pmtud = cJSON_CreateObject();
+    if (!tcp || !stun || !ext_ip || !pmtud) {
+        cJSON_Delete(tcp);
+        cJSON_Delete(stun);
+        cJSON_Delete(ext_ip);
+        cJSON_Delete(pmtud);
+        cJSON_Delete(object);
+        return false;
+    }
+    bool ok = add_bool(tcp, "ran", report->tcp_google_80.ran) &&
+              add_bool(tcp, "ok", report->tcp_google_80.ok) &&
+              add_number(tcp, "port", report->tcp_google_80.port) &&
+              add_number(tcp, "connectMs", report->tcp_google_80.connect_ms) &&
+              add_bool(stun, "ran", report->stun.ran) &&
+              add_number(stun, "sent", report->stun.sent) &&
+              add_number(stun, "received", report->stun.received) &&
+              add_number(stun, "outOfOrder", report->stun.out_of_order) &&
+              add_number(stun, "lossPct", report->stun.loss_pct) &&
+              add_number(stun, "outOfOrderPct", report->stun.ooo_pct) &&
+              add_number(stun, "rttMinMs", report->stun.rtt_min_ms) &&
+              add_number(stun, "rttAvgMs", report->stun.rtt_avg_ms) &&
+              add_number(stun, "rttMaxMs", report->stun.rtt_max_ms) &&
+              add_number(stun, "jitterMs", report->stun.jitter_ms) &&
+              add_bool(ext_ip, "ran", report->ext_ip.ran) &&
+              add_bool(ext_ip, "ipv4Ok", report->ext_ip.ipv4_ok) &&
+              add_bool(ext_ip, "ipv6Ok", report->ext_ip.ipv6_ok) &&
+              add_string(ext_ip, "ipv4", report->ext_ip.ipv4) &&
+              add_string(ext_ip, "ipv6", report->ext_ip.ipv6) &&
+              add_bool(pmtud, "ran", report->pmtud.ran) &&
+              add_bool(pmtud, "ok", report->pmtud.ok) &&
+              add_number(pmtud, "pmtu", report->pmtud.pmtu) &&
+              add_number(pmtud, "error", report->pmtud.error);
+    if (ok && cJSON_AddItemToObject(object, "tcpGoogle80", tcp)) tcp = NULL;
+    else ok = false;
+    if (ok && cJSON_AddItemToObject(object, "stun", stun)) stun = NULL;
+    else ok = false;
+    if (ok && cJSON_AddItemToObject(object, "externalIp", ext_ip)) ext_ip = NULL;
+    else ok = false;
+    if (ok && cJSON_AddItemToObject(object, "pmtud", pmtud)) pmtud = NULL;
+    else ok = false;
+    if (!ok) {
+        cJSON_Delete(tcp);
+        cJSON_Delete(stun);
+        cJSON_Delete(ext_ip);
+        cJSON_Delete(pmtud);
+        cJSON_Delete(object);
+        return false;
+    }
+    if (!cJSON_AddItemToObject(parent, "netdiag", object)) {
+        cJSON_Delete(object);
+        return false;
+    }
+    return true;
+}
+
+static bool add_lldp(cJSON *parent, const lldp_neighbor_t *neighbor)
+{
+    cJSON *object = cJSON_CreateObject();
+    if (!object) return false;
+    if (!add_number(object, "ttlS", neighbor->ttl_s) ||
+        !add_string(object, "systemName", neighbor->system_name) ||
+        !add_string(object, "systemDescription", neighbor->system_description) ||
+        !add_string(object, "portDescription", neighbor->port_description) ||
+        !add_bool(object, "pvidPresent", neighbor->pvid_present) ||
+        !add_number(object, "pvid", neighbor->pvid) ||
+        !cJSON_AddItemToObject(parent, "lldp", object)) {
+        cJSON_Delete(object);
+        return false;
+    }
+    return true;
+}
+
+static esp_err_t serialize_report(void)
+{
+    connect_dhcp_detail_t dhcp;
+    netdiag_report_t netdiag;
+    lldp_neighbor_t neighbor;
+    bool link_up;
+    bool have_ip;
+    connect_copy_report_state(&link_up, &have_ip, &dhcp);
+    bool has_report = netdiag_copy_report(&netdiag);
+    lldp_copy_neighbor(&neighbor);
+
+    cJSON *data = cJSON_CreateObject();
+    cJSON *root = NULL;
+    if (!data) return ESP_ERR_NO_MEM;
+
+    bool ok = add_bool(data, "linkUp", link_up) &&
+              add_bool(data, "ipv4Configured", link_up && have_ip);
+    if (ok) {
+        if (link_up && have_ip && dhcp.valid) ok = add_dhcp(data, &dhcp);
+        else ok = cJSON_AddNullToObject(data, "dhcp") != NULL;
+    }
+    if (ok) {
+        if (link_up && have_ip && s_have_netdiag && has_report) ok = add_netdiag(data, &netdiag);
+        else ok = cJSON_AddNullToObject(data, "netdiag") != NULL;
+    }
+    if (ok) {
+        if (link_up && neighbor.valid) ok = add_lldp(data, &neighbor);
+        else ok = cJSON_AddNullToObject(data, "lldp") != NULL;
+    }
+    if (!ok || !cJSON_PrintPreallocated(data, s_report_data, sizeof(s_report_data), false)) {
+        cJSON_Delete(data);
+        ESP_LOGE(TAG, "Could not encode BLE report JSON");
+        return ESP_ERR_NO_MEM;
+    }
+
+    uint32_t next_revision = s_revision;
+    bool changed = strcmp(s_report_data, s_previous_data) != 0;
+    if (changed || next_revision == 0) {
+        next_revision++;
+        if (next_revision == 0) next_revision = 1;
+    }
+    root = cJSON_CreateObject();
+    if (!root || !add_number(root, "version", 1) ||
+        !add_number(root, "revision", next_revision) ||
+        !cJSON_AddItemToObject(root, "data", data)) {
+        cJSON_Delete(root);
+        cJSON_Delete(data);
+        ESP_LOGE(TAG, "Could not allocate BLE report envelope");
+        return ESP_ERR_NO_MEM;
+    }
+    if (!cJSON_PrintPreallocated(root, s_report_json, sizeof(s_report_json), false)) {
+        cJSON_Delete(root);
+        ESP_LOGE(TAG, "BLE report exceeds the %u-byte JSON limit", (unsigned)sizeof(s_report_json));
+        return ESP_ERR_NO_MEM;
+    }
+    cJSON_Delete(root);
+    s_report_len = strlen(s_report_json);
+    s_revision = next_revision;
+    if (changed || s_previous_data[0] == '\0') {
+        memcpy(s_previous_data, s_report_data, strlen(s_report_data) + 1);
+    }
+    return changed ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+static bool connection_is_secure(uint16_t conn_handle, uint16_t *mtu)
+{
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(conn_handle, &desc) != 0) return false;
+    if (mtu) *mtu = ble_att_mtu(conn_handle);
+    return desc.sec_state.encrypted && desc.sec_state.authenticated && desc.sec_state.bonded;
+}
+
+static int append_chunk_descriptor(struct os_mbuf *om, uint16_t mtu)
+{
+    size_t chunk_data = mtu > CHUNK_HEADER_SIZE + 3 ? mtu - CHUNK_HEADER_SIZE - 3 : 0;
+    size_t count = chunk_data ? (s_report_len + chunk_data - 1) / chunk_data : 0;
+    if (!chunk_data || count > UINT16_MAX || s_report_len > UINT32_MAX) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    uint8_t descriptor[CHUNK_HEADER_SIZE];
+    put_u32_le(descriptor, s_revision);
+    put_u16_le(descriptor + 4, UINT16_MAX);
+    put_u16_le(descriptor + 6, count);
+    put_u32_le(descriptor + 8, s_report_len);
+    return os_mbuf_append(om, descriptor, sizeof(descriptor)) == 0 ?
+           0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int report_access(uint16_t conn_handle, uint16_t attr_handle,
+                         struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
+    uint16_t mtu;
+    if (!connection_is_secure(conn_handle, &mtu)) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+    size_t direct_limit = mtu > 1 ? mtu - 1 : 0;
+    int result;
+    if (s_report_len <= direct_limit) {
+        result = os_mbuf_append(ctxt->om, s_report_json, s_report_len) == 0 ?
+                 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    } else {
+        result = append_chunk_descriptor(ctxt->om, mtu);
+    }
+    xSemaphoreGive(s_report_mutex);
+    return result;
+}
+
+static bool enqueue_event(const ble_event_t *event)
+{
+    if (s_event_queue && xQueueSend(s_event_queue, event, 0) == pdTRUE) return true;
+    ESP_LOGE(TAG, "BLE event queue full; dropped event type %d", event->type);
+    return false;
+}
+
+static int command_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+    if (OS_MBUF_PKTLEN(ctxt->om) != 7) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    char command[7];
+    if (os_mbuf_copydata(ctxt->om, 0, sizeof(command), command) != 0) {
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    if (memcmp(command, "netdiag", sizeof(command)) != 0) {
+        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+    }
+    esp_err_t err = diag_cmd_run("netdiag");
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not queue netdiag command: %s", esp_err_to_name(err));
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    return 0;
+}
+
+static int control_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
+    uint16_t request_len = OS_MBUF_PKTLEN(ctxt->om);
+    uint8_t request[CONTROL_REQUEST_SIZE] = {0};
+    size_t logged_len = request_len < sizeof(request) ? request_len : sizeof(request);
+    bool copied = logged_len == 0 ||
+                  os_mbuf_copydata(ctxt->om, 0, logged_len, request) == 0;
+    bool decoded = request_len >= CONTROL_REQUEST_SIZE && copied;
+    uint32_t revision = decoded ? (uint32_t)request[0] |
+                                  (uint32_t)request[1] << 8 |
+                                  (uint32_t)request[2] << 16 |
+                                  (uint32_t)request[3] << 24 : 0;
+    uint16_t index = decoded ? (uint16_t)request[4] |
+                               (uint16_t)request[5] << 8 : 0;
+    uint32_t current_revision;
+    bool selected = false;
+    xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+    current_revision = s_revision;
+    uint16_t mtu = ble_att_mtu(conn_handle);
+    size_t chunk_size = mtu > CHUNK_HEADER_SIZE + 3 ?
+                        mtu - CHUNK_HEADER_SIZE - 3 : 0;
+    size_t chunk_count = chunk_size ? (s_report_len + chunk_size - 1) / chunk_size : 0;
+    selected = decoded && revision == current_revision && index < chunk_count;
+    xSemaphoreGive(s_report_mutex);
+
+    char bytes[CONTROL_REQUEST_SIZE * 3 + 1] = {0};
+    size_t bytes_len = 0;
+    for (size_t i = 0; i < logged_len && copied; i++) {
+        bytes_len += (size_t)snprintf(bytes + bytes_len, sizeof(bytes) - bytes_len,
+                                      "%s%02x", i ? " " : "", request[i]);
+    }
+    if (!copied) {
+        ESP_LOGD(TAG, "[EG-REPORT-TRACE] write len=%u bytes=<unavailable> "
+                 "revision=<unavailable> index=<unavailable> current_revision=%" PRIu32
+                 " validation=copy_failed selected=no",
+                 (unsigned)request_len, current_revision);
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    const char *validation = request_len == CONTROL_REQUEST_SIZE ?
+                             "valid" : "invalid_length";
+    char revision_text[16] = "<unavailable>";
+    char index_text[16] = "<unavailable>";
+    if (decoded) {
+        snprintf(revision_text, sizeof(revision_text), "%" PRIu32, revision);
+        snprintf(index_text, sizeof(index_text), "%u", (unsigned)index);
+    }
+    if (request_len != CONTROL_REQUEST_SIZE) {
+        ESP_LOGD(TAG, "[EG-REPORT-TRACE] write len=%u bytes=%s revision=%s index=%s "
+                 "current_revision=%" PRIu32 " validation=%s selected=%s",
+                 (unsigned)request_len, bytes, revision_text, index_text,
+                 current_revision, validation, selected ? "yes" : "no");
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+
+    ble_event_t event = {
+        .type = BLE_EVENT_CHUNK,
+        .revision = revision,
+        .index = index,
+        .conn_handle = conn_handle,
+    };
+    bool queued = enqueue_event(&event);
+    ESP_LOGD(TAG, "[EG-REPORT-TRACE] write len=%u bytes=%s revision=%s index=%s "
+             "current_revision=%" PRIu32 " validation=%s selected=%s",
+             (unsigned)request_len, bytes, revision_text, index_text, current_revision,
+             queued ? "queued" : "queue_full", selected ? "yes" : "no");
+    return queued ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int send_notification(uint16_t conn_handle, const void *data, uint16_t length)
+{
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, length);
+    if (!om) return BLE_HS_ENOMEM;
+    return ble_gatts_notify_custom(conn_handle, s_report_value_handle, om);
+}
+
+static bool notify_snapshot(void)
+{
+    uint16_t conn_handle;
+    bool subscribed;
+    portENTER_CRITICAL(&s_ble_state_mux);
+    conn_handle = s_conn_handle;
+    subscribed = s_subscribed && s_authenticated;
+    portEXIT_CRITICAL(&s_ble_state_mux);
+    if (conn_handle == BLE_HS_CONN_HANDLE_NONE || !subscribed) return false;
+
+    uint16_t mtu;
+    if (!connection_is_secure(conn_handle, &mtu)) return false;
+    xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+    int result;
+    if (s_report_len <= mtu - 3) {
+        result = send_notification(conn_handle, s_report_json, s_report_len);
+    } else {
+        struct os_mbuf *om = ble_hs_mbuf_from_flat("", 0);
+        result = om ? append_chunk_descriptor(om, mtu) : BLE_HS_ENOMEM;
+        if (result == 0) result = ble_gatts_notify_custom(conn_handle, s_report_value_handle, om);
+        else if (om) os_mbuf_free_chain(om);
+    }
+    xSemaphoreGive(s_report_mutex);
+    if (result != 0) ESP_LOGW(TAG, "Report notification failed: %d", result);
+    return result == 0;
+}
+
+static void put_u16_le(uint8_t *dst, uint16_t value)
+{
+    dst[0] = (uint8_t)value;
+    dst[1] = (uint8_t)(value >> 8);
+}
+
+static void put_u32_le(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t)value;
+    dst[1] = (uint8_t)(value >> 8);
+    dst[2] = (uint8_t)(value >> 16);
+    dst[3] = (uint8_t)(value >> 24);
+}
+
+static void send_report_chunk(const ble_event_t *event)
+{
+    uint16_t conn_handle;
+    bool subscribed_state;
+    bool authenticated_state;
+    bool subscribed;
+    bool notifications_enabled;
+    portENTER_CRITICAL(&s_ble_state_mux);
+    conn_handle = s_conn_handle;
+    subscribed_state = s_subscribed;
+    authenticated_state = s_authenticated;
+    notifications_enabled = subscribed_state && conn_handle == event->conn_handle;
+    subscribed = subscribed_state && authenticated_state && conn_handle == event->conn_handle;
+    portEXIT_CRITICAL(&s_ble_state_mux);
+    uint16_t mtu = conn_handle == BLE_HS_CONN_HANDLE_NONE ? 0 : ble_att_mtu(conn_handle);
+    ESP_LOGD(TAG, "[EG-REPORT-TRACE] sender state requested_conn=%u active_conn=%u "
+             "report_uuid=7B9E4D4E-1A6B-4E81-9A6D-454748000002 value_handle=%u "
+             "subscribed=%d authenticated=%d notifications_enabled=%d",
+             event->conn_handle, conn_handle, s_report_value_handle,
+             subscribed_state, authenticated_state, notifications_enabled);
+    if (!subscribed) {
+        ESP_LOGD(TAG, "[EG-REPORT-TRACE] response skipped notifications_enabled=%d "
+                 "mtu=%u frame_len=0 payload_len=0 notify_rc=<not_called> "
+                 "requested_conn=%u active_conn=%u",
+                 notifications_enabled, mtu, event->conn_handle, conn_handle);
+        return;
+    }
+
+    uint16_t secure_mtu;
+    if (!connection_is_secure(conn_handle, &secure_mtu) ||
+        secure_mtu <= CHUNK_HEADER_SIZE + 3) {
+        ESP_LOGD(TAG, "[EG-REPORT-TRACE] response skipped notifications_enabled=%d "
+                 "mtu=%u frame_len=0 payload_len=0 notify_rc=<not_called> "
+                 "requested_conn=%u active_conn=%u",
+                 notifications_enabled, mtu, event->conn_handle, conn_handle);
+        return;
+    }
+    mtu = secure_mtu;
+    xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+    size_t chunk_size = mtu - 3 - CHUNK_HEADER_SIZE;
+    size_t chunk_count = (s_report_len + chunk_size - 1) / chunk_size;
+    uint8_t frame[517];
+    put_u32_le(frame, s_revision);
+    put_u16_le(frame + 4, event->index);
+    bool stale_revision = event->revision != s_revision;
+    bool out_of_range = event->index >= chunk_count;
+    if (stale_revision || out_of_range) {
+        put_u16_le(frame + 6, 0);
+        put_u32_le(frame + 8, (uint32_t)s_report_len);
+        ESP_LOGD(TAG, "[EG-REPORT-TRACE] rejected revision=%" PRIu32
+                 " index=%u current_revision=%" PRIu32
+                 " stale_revision=%d out_of_range=%d selected=no",
+                 event->revision, event->index, s_revision, stale_revision, out_of_range);
+        int rc = send_notification(conn_handle, frame, CHUNK_HEADER_SIZE);
+        ESP_LOGD(TAG, "[EG-REPORT-TRACE] response notifications_enabled=%d mtu=%u "
+                 "frame_len=%u payload_len=0 notify_rc=%d",
+                 notifications_enabled, mtu, CHUNK_HEADER_SIZE, rc);
+        if (rc != 0) ESP_LOGW(TAG, "Chunk rejection notification failed: %d", rc);
+        xSemaphoreGive(s_report_mutex);
+        return;
+    }
+
+    size_t offset = event->index * chunk_size;
+    size_t data_len = s_report_len - offset;
+    if (data_len > chunk_size) data_len = chunk_size;
+    put_u16_le(frame + 6, (uint16_t)chunk_count);
+    put_u32_le(frame + 8, (uint32_t)s_report_len);
+    memcpy(frame + CHUNK_HEADER_SIZE, s_report_json + offset, data_len);
+    int rc = send_notification(conn_handle, frame, CHUNK_HEADER_SIZE + data_len);
+    ESP_LOGD(TAG, "[EG-REPORT-TRACE] response notifications_enabled=%d mtu=%u "
+             "frame_len=%u payload_len=%u notify_rc=%d",
+             notifications_enabled, mtu, (unsigned)(CHUNK_HEADER_SIZE + data_len),
+             (unsigned)data_len, rc);
+    xSemaphoreGive(s_report_mutex);
+    if (rc != 0) ESP_LOGW(TAG, "Chunk notification failed: %d", rc);
+}
+
+static bool refresh_report(void)
+{
+    xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+    esp_err_t err = serialize_report();
+    xSemaphoreGive(s_report_mutex);
+    if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGE(TAG, "Report serialization failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return err == ESP_OK;
+}
+
+static void report_task(void *arg)
+{
+    ble_event_t event;
+    for (;;) {
+        if (xQueueReceive(s_event_queue, &event, portMAX_DELAY) != pdTRUE) continue;
+        switch (event.type) {
+            case BLE_EVENT_LINK_UP:
+                s_have_netdiag = false;
+                break;
+            case BLE_EVENT_LINK_DOWN:
+                s_have_netdiag = false;
+                break;
+            case BLE_EVENT_GOT_IP:
+                break;
+            case BLE_EVENT_NETDIAG:
+                s_have_netdiag = true;
+                break;
+            case BLE_EVENT_LLDP:
+                break;
+            case BLE_EVENT_REFRESH:
+                break;
+            case BLE_EVENT_CHUNK:
+                send_report_chunk(&event);
+                continue;
+        }
+        xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+        uint32_t previous_revision = s_revision;
+        xSemaphoreGive(s_report_mutex);
+        bool changed = refresh_report();
+        xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+        uint32_t current_revision = s_revision;
+        xSemaphoreGive(s_report_mutex);
+        if (current_revision != previous_revision) {
+            ESP_LOGD(TAG, "[EG-REPORT-TRACE] revision source_event=%d previous=%" PRIu32
+                     " current=%" PRIu32,
+                     event.type, previous_revision, current_revision);
+        }
+        if (changed || event.type == BLE_EVENT_NETDIAG ||
+            event.type == BLE_EVENT_REFRESH) {
+            notify_snapshot();
+        }
+    }
+}
+
+static void on_connect_event(connect_event_t event, void *ctx)
+{
+    ble_event_t queued = {0};
+    switch (event) {
+        case CONNECT_EVENT_LINK_UP: queued.type = BLE_EVENT_LINK_UP; break;
+        case CONNECT_EVENT_LINK_DOWN: queued.type = BLE_EVENT_LINK_DOWN; break;
+        case CONNECT_EVENT_GOT_IP: queued.type = BLE_EVENT_GOT_IP; break;
+        default: return;
+    }
+    enqueue_event(&queued);
+}
+
+static void on_netdiag_report(void *ctx)
+{
+    ble_event_t event = { .type = BLE_EVENT_NETDIAG };
+    enqueue_event(&event);
+}
+
+static void on_lldp_neighbor(void *ctx)
+{
+    ble_event_t event = { .type = BLE_EVENT_LLDP };
+    enqueue_event(&event);
+}
+
+static void start_advertising(void);
+
+static bool delete_peer_bond(uint16_t conn_handle)
+{
+    struct ble_gap_conn_desc desc;
+    int rc = ble_gap_conn_find(conn_handle, &desc);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Cannot find connection %u to reset stale BLE bond: %d",
+                 conn_handle, rc);
+        return false;
+    }
+
+    rc = ble_store_util_delete_peer(&desc.peer_id_addr);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Could not delete stale BLE bond for connection %u: %d",
+                 conn_handle, rc);
+        return false;
+    }
+    ESP_LOGW(TAG, "Deleted stale BLE bond for connection %u; reconnect to pair again",
+             conn_handle);
+    return true;
+}
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    switch (event->type) {
+        case BLE_GAP_EVENT_CONNECT:
+            if (event->connect.status == 0) {
+                uint16_t previous_conn;
+                bool previous_subscribed;
+                bool previous_authenticated;
+                bool retain_subscription;
+                bool retain_authentication;
+                bool subscribed_after;
+                bool authenticated_after;
+                uint16_t subscription_owner;
+                uint16_t authentication_owner;
+                portENTER_CRITICAL(&s_ble_state_mux);
+                previous_conn = s_conn_handle;
+                previous_subscribed = s_subscribed;
+                previous_authenticated = s_authenticated;
+                retain_subscription =
+                    s_subscription_conn_handle == event->connect.conn_handle;
+                retain_authentication =
+                    s_authenticated_conn_handle == event->connect.conn_handle;
+                s_conn_handle = event->connect.conn_handle;
+                s_subscribed = retain_subscription && s_subscribed;
+                s_authenticated = retain_authentication && s_authenticated;
+                subscribed_after = s_subscribed;
+                authenticated_after = s_authenticated;
+                subscription_owner = s_subscription_conn_handle;
+                authentication_owner = s_authenticated_conn_handle;
+                portEXIT_CRITICAL(&s_ble_state_mux);
+                ESP_LOGD(TAG, "[EG-REPORT-TRACE] connect event_conn=%u previous_conn=%u "
+                         "subscribed_before=%d after=%d subscribed_owner=%u "
+                         "authenticated_before=%d after=%d auth_owner=%u",
+                         event->connect.conn_handle, previous_conn, previous_subscribed,
+                         subscribed_after, subscription_owner,
+                         previous_authenticated, authenticated_after,
+                         authentication_owner);
+                int rc = authenticated_after ? 0 :
+                         ble_gap_security_initiate(event->connect.conn_handle);
+                if (authenticated_after) {
+                    ESP_LOGD(TAG, "[EG-REPORT-TRACE] security already restored conn=%u",
+                             event->connect.conn_handle);
+                }
+                if (rc != 0) {
+                    ESP_LOGE(TAG, "Could not initiate authenticated pairing: %d", rc);
+                    ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                }
+            } else {
+                start_advertising();
+            }
+            return 0;
+        case BLE_GAP_EVENT_DISCONNECT:
+        {
+            bool previous_subscribed;
+            uint16_t active_conn_after;
+            bool cleared_active;
+            bool subscribed_after;
+            portENTER_CRITICAL(&s_ble_state_mux);
+            cleared_active = s_conn_handle == event->disconnect.conn.conn_handle;
+            previous_subscribed = s_subscribed;
+            if (cleared_active) {
+                s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+                s_subscribed = false;
+                s_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+                s_authenticated = false;
+                s_authenticated_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            }
+            active_conn_after = s_conn_handle;
+            subscribed_after = s_subscribed;
+            portEXIT_CRITICAL(&s_ble_state_mux);
+            ESP_LOGD(TAG, "[EG-REPORT-TRACE] reset reason=disconnect event_conn=%u "
+                     "cleared_active=%d subscribed_before=%d subscribed_after=%d "
+                     "active_conn_after=%u",
+                     event->disconnect.conn.conn_handle, cleared_active,
+                     previous_subscribed, subscribed_after, active_conn_after);
+            start_advertising();
+            return 0;
+        }
+        case BLE_GAP_EVENT_SUBSCRIBE:
+        {
+            bool report_characteristic = event->subscribe.attr_handle == s_report_value_handle;
+            bool subscribed_before;
+            bool subscribed_after;
+            uint16_t active_conn;
+            bool subscription_matches;
+            uint8_t previous_cccd = (event->subscribe.prev_notify ? 0x01 : 0) |
+                                    (event->subscribe.prev_indicate ? 0x02 : 0);
+            uint8_t cccd_value = (event->subscribe.cur_notify ? 0x01 : 0) |
+                                 (event->subscribe.cur_indicate ? 0x02 : 0);
+            portENTER_CRITICAL(&s_ble_state_mux);
+            subscribed_before = s_subscribed;
+            active_conn = s_conn_handle;
+            subscription_matches = active_conn == BLE_HS_CONN_HANDLE_NONE ||
+                                   active_conn == event->subscribe.conn_handle;
+            if (report_characteristic && subscription_matches) {
+                s_subscribed = event->subscribe.cur_notify;
+                s_subscription_conn_handle = event->subscribe.conn_handle;
+            }
+            subscribed_after = s_subscribed;
+            portEXIT_CRITICAL(&s_ble_state_mux);
+            ESP_LOGD(TAG, "[EG-REPORT-TRACE] subscribe callback_ran=1 event_conn=%u "
+                     "active_conn=%u report_uuid=7B9E4D4E-1A6B-4E81-9A6D-454748000002 "
+                     "report_value_handle=%u event_value_handle=%u report_characteristic=%d "
+                     "cccd_before=0x%02x cccd=0x%02x "
+                     "notify_before=%d notify=%d indicate_before=%d indicate=%d "
+                     "state_updated=%d notifications_enabled_before=%d after=%d",
+                     event->subscribe.conn_handle, active_conn, s_report_value_handle,
+                     event->subscribe.attr_handle, report_characteristic,
+                     previous_cccd, cccd_value, event->subscribe.prev_notify,
+                     event->subscribe.cur_notify, event->subscribe.prev_indicate,
+                     event->subscribe.cur_indicate,
+                     report_characteristic && subscription_matches,
+                     subscribed_before, subscribed_after);
+            if (report_characteristic) {
+                if (event->subscribe.cur_notify) {
+                    ble_event_t queued = { .type = BLE_EVENT_REFRESH };
+                    enqueue_event(&queued);
+                }
+            }
+            return 0;
+        }
+        case BLE_GAP_EVENT_ENC_CHANGE: {
+            struct ble_gap_conn_desc desc;
+            int find_rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
+            bool secure = find_rc == 0 &&
+                          desc.sec_state.encrypted && desc.sec_state.authenticated &&
+                          desc.sec_state.bonded;
+            bool current_connection;
+            uint16_t active_conn;
+            portENTER_CRITICAL(&s_ble_state_mux);
+            active_conn = s_conn_handle;
+            current_connection = s_conn_handle == event->enc_change.conn_handle;
+            bool pending_connection = s_conn_handle == BLE_HS_CONN_HANDLE_NONE && secure;
+            if (current_connection || pending_connection) {
+                s_authenticated = secure;
+                s_authenticated_conn_handle = event->enc_change.conn_handle;
+            }
+            portEXIT_CRITICAL(&s_ble_state_mux);
+            ESP_LOGD(TAG, "[EG-REPORT-TRACE] security event_conn=%u active_conn=%u "
+                     "status=%d current=%d pending=%d live_secure=%d",
+                     event->enc_change.conn_handle, active_conn,
+                     event->enc_change.status, current_connection,
+                     pending_connection, secure);
+            if (secure && (current_connection || pending_connection)) {
+                ble_event_t queued = { .type = BLE_EVENT_REFRESH };
+                enqueue_event(&queued);
+            } else {
+                ESP_LOGW(TAG, "BLE security unavailable: status=%d conn_find=%d "
+                         "current_connection=%d encrypted=%d authenticated=%d bonded=%d",
+                         event->enc_change.status, find_rc,
+                         current_connection,
+                         find_rc == 0 && desc.sec_state.encrypted,
+                         find_rc == 0 && desc.sec_state.authenticated,
+                         find_rc == 0 && desc.sec_state.bonded);
+                if (current_connection &&
+                    event->enc_change.status == BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING)) {
+                    delete_peer_bond(event->enc_change.conn_handle);
+                    ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                }
+            }
+            return 0;
+        }
+        case BLE_GAP_EVENT_REPEAT_PAIRING:
+            if (delete_peer_bond(event->repeat_pairing.conn_handle)) {
+                return BLE_GAP_REPEAT_PAIRING_RETRY;
+            }
+            return BLE_HS_EAPP;
+        case BLE_GAP_EVENT_PASSKEY_ACTION: {
+            struct ble_sm_io io = {0};
+            if (event->passkey.params.action != BLE_SM_IOACT_DISP) {
+                ESP_LOGE(TAG, "Unexpected BLE passkey action %d", event->passkey.params.action);
+                return BLE_HS_EAPP;
+            }
+            io.action = BLE_SM_IOACT_DISP;
+            io.passkey = BLE_SHARED_PASSKEY;
+            int rc = ble_sm_inject_io(event->passkey.conn_handle, &io);
+            if (rc != 0) ESP_LOGE(TAG, "Could not set BLE passkey: %d", rc);
+            return rc;
+        }
+        default:
+            return 0;
+    }
+}
+
+static void advertise(void)
+{
+    uint8_t addr_type;
+    int rc = ble_hs_id_infer_auto(0, &addr_type);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Could not infer BLE address type: %d", rc);
+        return;
+    }
+
+    struct ble_hs_adv_fields fields = {0};
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids128 = (ble_uuid128_t *)&s_service_uuid;
+    fields.num_uuids128 = 1;
+    fields.uuids128_is_complete = 1;
+    rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Could not set BLE advertising fields: %d", rc);
+        return;
+    }
+
+    struct ble_hs_adv_fields response = {0};
+    response.name = (const uint8_t *)"EtherGallop";
+    response.name_len = strlen("EtherGallop");
+    response.name_is_complete = 1;
+    rc = ble_gap_adv_rsp_set_fields(&response);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "Could not set BLE scan response: %d", rc);
+        return;
+    }
+
+    struct ble_gap_adv_params params = {0};
+    params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    rc = ble_gap_adv_start(addr_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
+    if (rc != 0) ESP_LOGE(TAG, "Could not start BLE advertising: %d", rc);
+}
+
+static void start_advertising(void)
+{
+    advertise();
+}
+
+static void on_host_reset(int reason)
+{
+    ESP_LOGE(TAG, "NimBLE host reset: %d", reason);
+}
+
+static void on_host_sync(void)
+{
+    start_advertising();
+}
+
+static void host_task(void *arg)
+{
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+esp_err_t ble_gatt_start(void)
+{
+    esp_log_level_set(TAG, ESP_LOG_DEBUG);
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK) return err;
+    err = nimble_port_init();
+    if (err != ESP_OK) return err;
+
+    s_event_queue = xQueueCreate(16, sizeof(ble_event_t));
+    if (!s_event_queue) return ESP_ERR_NO_MEM;
+    s_report_mutex = xSemaphoreCreateMutex();
+    if (!s_report_mutex) {
+        vQueueDelete(s_event_queue);
+        s_event_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+    int rc = ble_svc_gap_device_name_set("EtherGallop");
+    if (rc == 0) rc = ble_gatts_count_cfg(s_services);
+    if (rc == 0) rc = ble_gatts_add_svcs(s_services);
+    if (rc != 0) return ESP_FAIL;
+
+    ble_hs_cfg.reset_cb = on_host_reset;
+    ble_hs_cfg.sync_cb = on_host_sync;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY;
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_mitm = 1;
+    ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_store_config_init();
+
+    if (!refresh_report()) return ESP_ERR_NO_MEM;
+    if (xTaskCreate(report_task, "ble_report", 6144, NULL, 5, NULL) != pdPASS) {
+        vSemaphoreDelete(s_report_mutex);
+        vQueueDelete(s_event_queue);
+        s_report_mutex = NULL;
+        s_event_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    err = connect_register_event_cb(on_connect_event, NULL);
+    if (err == ESP_OK) err = netdiag_register_report_cb(on_netdiag_report, NULL);
+    if (err == ESP_OK) err = lldp_register_neighbor_cb(on_lldp_neighbor, NULL);
+    if (err != ESP_OK) return err;
+
+    nimble_port_freertos_init(host_task);
+    return ESP_OK;
+}

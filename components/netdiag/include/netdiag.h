@@ -10,8 +10,8 @@ extern "C" {
 /**
  * Fixed-size, packed diagnostic report -- one pass's worth of
  * results. Packed and pointer-free on purpose so it can be memcpy'd
- * straight into a BLE GATT characteristic later (S31 build); no
- * dynamic allocation, no strings beyond fixed buffers.
+ * into transport-independent output formats; no dynamic allocation,
+ * no strings beyond fixed buffers.
  */
 #pragma pack(push, 1)
 
@@ -50,8 +50,15 @@ typedef struct {
     int error;     // errno captured at the point of failure; 0 if ok or not run
 } netdiag_pmtud_result_t;
 
+typedef enum {
+    NETDIAG_CAPTIVE_UNKNOWN,
+    NETDIAG_CAPTIVE_NOT_DETECTED,
+    NETDIAG_CAPTIVE_DETECTED,
+} netdiag_captive_status_t;
+
 typedef struct {
     uint32_t uptime_s; // seconds since boot at the time this pass ran
+    netdiag_captive_status_t captive_portal;
     netdiag_ping_result_t ping_gw;
     netdiag_ping_result_t ping_1111;
     netdiag_ping_result_t ping_google;
@@ -64,22 +71,23 @@ typedef struct {
 #pragma pack(pop)
 
 /**
- * Returns the most recently completed diagnostic pass. Report is
- * only swapped in whole once a pass finishes, so this is always a
- * consistent snapshot, never a partial one mid-run.
+ * Returns the most recently completed diagnostic pass. A captive
+ * portal result may stop a pass early; later tests then remain ran=false.
  *
- * ponytail: single writer (netdiag_task), no lock. Fine for one
- * reader too (e.g. a future BLE read/notify handler on S31); add a
- * lock if a second concurrent reader shows up.
+ * ponytail: single writer; consumers needing a consistent snapshot
+ * should use netdiag_copy_report().
  */
 const netdiag_report_t *netdiag_get_report(void);
+bool netdiag_copy_report(netdiag_report_t *report);
+
+typedef void (*netdiag_report_cb_t)(void *ctx);
+esp_err_t netdiag_register_report_cb(netdiag_report_cb_t cb, void *ctx);
 
 /**
  * Starts netdiag's event-driven diagnostic runner: subscribes to
- * connect's link/IP events and runs a full pass (ping to gateway,
- * 1.1.1.1, google.com; TCP connect to google.com:80; STUN loss/RTT
- * probe; PMTUD to 1.1.1.1) every time a DHCPv4 lease is obtained -- never before,
- * since these are all IP-dependent tests. A run already in progress
+ * connect's link/IP events and runs a diagnostic pass (gateway ping,
+ * captive-portal check, then the remaining IP tests) every time a
+ * DHCPv4 lease is obtained -- never before. A run already in progress
  * when link drops is not force-aborted (each sub-test has its own
  * bounded timeout and will finish on its own); a new run simply
  * won't start again until GOT_IP fires again after the next LINK_UP.

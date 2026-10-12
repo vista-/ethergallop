@@ -1,4 +1,5 @@
 #pragma once
+#include "netdiag.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +18,7 @@ extern "C" {
  * Call once, after connect_start(). Does not block.
  */
 extern volatile bool s_link_up; // set/cleared by connect_event_handler
+netdiag_captive_status_t netdiag_detect_captive_portal(void);
 
 #ifdef __cplusplus
 }

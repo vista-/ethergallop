@@ -15,8 +15,6 @@ CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 # vendor-specific ones lwIP itself has no built-in use for and would
 # otherwise silently discard. Target-agnostic (pure lwIP feature),
 # so this lives in the shared defaults, not a per-target file.
-# UNVERIFIED exact symbol: this project has no generated sdkconfig
-# with this hook enabled yet. If it doesn't take effect, check
-# menuconfig -> Component config -> LWIP -> Hooks -> "DHCP: Extra
-# option hook" and set it to Custom there instead.
+# Keep this enabled in the active sdkconfig as well, so option
+# 114 classification is available in the current build.
 CONFIG_LWIP_HOOK_DHCP_EXTRA_OPTION_CUSTOM=y
