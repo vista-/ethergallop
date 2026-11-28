@@ -14,17 +14,14 @@ extern "C" {
  * response (it didn't -- and that response may hand us the exact
  * next-hop MTU directly, per RFC 1191).
  *
- * Sequence: a floor probe at 68 bytes (RFC 791's guaranteed-minimum
- * MTU) first -- if even that gets no response at all, the target is
- * unreachable or ICMP is blackholed somewhere on the path, and this
- * reports failure rather than guessing. Otherwise, one probe at 1500
- * bytes (standard Ethernet, this module's search ceiling -- jumbo
- * frames aren't covered): success there means the full path supports
- * 1500, and a Fragmentation-Needed reply with a nonzero next-hop MTU
- * gives the answer immediately. Only if that's inconclusive (an
- * older router reports Fragmentation Needed without including the
- * next-hop MTU, or the probe is silently dropped) does this fall
- * back to a bounded binary search between the two.
+ * Probes are sent through a raw IPv4 PCB bound to ETH_DEF with a
+ * complete DF IPv4 header. Only correlated Echo Replies and
+ * Fragmentation-Needed quotes count as evidence. A reported next-hop
+ * MTU narrows the search as an upper bound; the candidate is still
+ * tested against the target. Silence never proves that a size is too
+ * large, so an inconclusive probe fails the discovery instead of
+ * producing a guessed result. Search is bounded to 68 bytes through
+ * min(1500, the active interface MTU).
  *
  * out may be NULL if the caller doesn't want the result recorded.
  */

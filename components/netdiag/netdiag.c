@@ -59,13 +59,13 @@ static void netdiag_log_report(const netdiag_report_t *r)
         ESP_LOGI(TAG, "  ext ip: v4=%s v6=%s", r->ext_ip.ipv4_ok ? r->ext_ip.ipv4 : "(failed)",
                  r->ext_ip.ipv6_ok ? r->ext_ip.ipv6 : "(failed)");
     }
-    //if (r->pmtud.ran) {
-    //    if (r->pmtud.ok) {
-    //        ESP_LOGI(TAG, "  pmtud: %u bytes", r->pmtud.pmtu);
-    //    } else {
-    //        ESP_LOGI(TAG, "  pmtud: FAILED (error %d)", r->pmtud.error);
-    //    }
-    //}
+    if (r->pmtud.ran) {
+        if (r->pmtud.ok) {
+            ESP_LOGI(TAG, "  pmtud to 1.1.1.1: path MTU=%u bytes (IPv4 packet)", r->pmtud.pmtu);
+        } else {
+            ESP_LOGW(TAG, "  pmtud to 1.1.1.1: FAILED (error %d)", r->pmtud.error);
+        }
+    }
     ESP_LOGI(TAG, "=== end report (struct is %u bytes, BLE-ready) ===", (unsigned)sizeof(*r));
 }
 
@@ -154,7 +154,7 @@ static void netdiag_run_once(void)
 
     get_ext_ip(&report.ext_ip);
 
-    //pmtud_discover(&report.pmtud);
+    pmtud_discover(&report.pmtud);
 
     publish_report(&report);
     netdiag_log_report(&report);
@@ -217,7 +217,7 @@ esp_err_t netdiag_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    esp_err_t err = diag_cmd_register("netdiag", "Run the IP diagnostic pass (gateway/captive/ping/TCP/STUN/ext-IP)", cmd_trigger, NULL);
+    esp_err_t err = diag_cmd_register("netdiag", "Run IP diagnostics (gateway/captive/ping/TCP/STUN/ext-IP/PMTUD)", cmd_trigger, NULL);
     if (err != ESP_OK) {
         vTaskDelete(task);
         vSemaphoreDelete(s_trigger);

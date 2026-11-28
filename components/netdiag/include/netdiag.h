@@ -46,7 +46,7 @@ typedef struct {
 typedef struct {
     bool ran;
     bool ok;
-    uint16_t pmtu; // discovered path MTU in bytes, valid only if ok
+    uint16_t pmtu; // IPv4 path MTU in bytes, including the IPv4 header; valid only if ok
     int error;     // errno captured at the point of failure; 0 if ok or not run
 } netdiag_pmtud_result_t;
 
@@ -86,9 +86,9 @@ esp_err_t netdiag_register_report_cb(netdiag_report_cb_t cb, void *ctx);
 /**
  * Starts netdiag's event-driven diagnostic runner: subscribes to
  * connect's link/IP events and runs a diagnostic pass (gateway ping,
- * captive-portal check, then the remaining IP tests) every time a
- * DHCPv4 lease is obtained -- never before. A run already in progress
- * when link drops is not force-aborted (each sub-test has its own
+ * captive-portal check, then the remaining IP tests including PMTUD
+ * to 1.1.1.1) every time a DHCPv4 lease is obtained -- never before.
+ * A run already in progress when link drops is not force-aborted (each sub-test has its own
  * bounded timeout and will finish on its own); a new run simply
  * won't start again until GOT_IP fires again after the next LINK_UP.
  *

@@ -1,319 +1,438 @@
-// #include <string.h>
-// #include <errno.h>
-// #include <inttypes.h>
-// #include <fcntl.h>
-// #include <unistd.h>
-// #include <sys/ioctl.h>
-// #include <sys/select.h>
-// #include <sys/socket.h>
-// #include <netinet/in.h>
-// #include <arpa/inet.h>
-// #include "esp_log.h"
-// #include "esp_random.h"
-// #include "esp_netif.h"
-// #include "esp_netif_net_stack.h"
-// #include "lwip/prot/ethernet.h"
-// #include "lwip/etharp.h"
-// #include "esp_vfs_l2tap.h"
-// #include "icmp_proto.h"
-// #include "pmtud.h"
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
-// static const char *TAG = "netdiag/pmtud";
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_netif.h"
+#include "esp_netif_net_stack.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "lwip/ip4_addr.h"
+#include "lwip/inet.h"
+#include "lwip/pbuf.h"
+#include "lwip/raw.h"
+#include "lwip/tcpip.h"
+#include "lwip/prot/icmp.h"
+#include "lwip/prot/ip4.h"
 
-// // Same target ping.c already uses elsewhere in this component --
-// // reusing it means no new external dependency for this test.
-// #define PMTUD_TARGET_HOST "1.1.1.1"
+#include "icmp_proto.h"
+#include "pmtud.h"
 
-// #define PMTUD_MIN_MTU        68   // RFC 791's guaranteed minimum -- every IPv4 path must support this
-// #define PMTUD_MAX_MTU        1500 // standard Ethernet; jumbo frames aren't covered by this search
-// #define PMTUD_ASSUMED_IP_HDR 20   // no-options IPv4 header
-// #define PMTUD_PROBE_TIMEOUT_MS 500
-// #define PMTUD_BINARY_SEARCH_ITERATIONS 8
-// #define PMTUD_TTL 64
-// #define PMTUD_ARP_WAIT_MS 1000
+static const char *TAG = "netdiag/pmtud";
 
-// typedef enum {
-//     PMTUD_PROBE_OK,         // Echo Reply received -- this size got through
-//     PMTUD_PROBE_TOO_BIG,    // Fragmentation Needed received (next_hop_mtu in *out_next_hop_mtu, 0 if not reported)
-//     PMTUD_PROBE_NO_RESPONSE // timeout -- could be "too big and silently dropped" or "target unreachable"
-// } pmtud_probe_result_t;
+#define PMTUD_TARGET_HOST       "1.1.1.1"
+#define PMTUD_MIN_MTU           68U
+#define PMTUD_MAX_MTU           1500U
+#define PMTUD_IP_HEADER_LEN     20U
+#define PMTUD_TIMEOUT_MS        600U
+#define PMTUD_MAX_PROBES        12U
+#define PMTUD_TIMEOUT_RETRIES   2U
+#define PMTUD_TTL               64U
+#define PMTUD_MAGIC             UINT32_C(0x504d5455)
 
-// // Internet checksum (RFC 1071). Deliberately NOT byte-swapped when
-// // written back into the checksum field -- see the note in rfc2544's
-// // equivalent, same reasoning applies here.
-// static uint16_t inet_checksum(const void *data, size_t len)
-// {
-//     const uint16_t *buf = data;
-//     uint32_t sum = 0;
-//     for (; len > 1; len -= 2) sum += *buf++;
-//     if (len == 1) sum += *(const uint8_t *)buf;
-//     while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-//     return (uint16_t)~sum;
-// }
+typedef enum {
+    PROBE_OK,
+    PROBE_TOO_BIG,
+    PROBE_IGNORE,
+    PROBE_TIMEOUT,
+    PROBE_SEND_ERROR,
+} probe_result_t;
 
-// // PMTUD's target is off-subnet, so the frame we send needs the
-// // *gateway's* MAC as its Ethernet destination, not the target's --
-// // unlike rfc2544_engine's loopback tests, which stay on-link and can
-// // just broadcast. Tries the ARP cache first; if it's cold, forces
-// // resolution the lazy way (a throwaway UDP socket send makes lwIP's
-// // normal IP output path ARP-resolve the gateway for us) and retries.
-// //
-// // FILL IN: replace this with however `connect` already exposes the
-// // active esp_netif_t* -- e.g. connect_get_netif() -- if it has one.
-// // Falling back to esp_netif_get_default_netif() here as a stand-in.
-// static bool resolve_gateway_mac(esp_netif_t *netif, uint32_t dst_ip, uint8_t out_mac[6])
-// {
-//     esp_netif_ip_info_t ip_info;
-//     if (esp_netif_get_ip_info(netif, &ip_info) != ESP_OK) return false;
+typedef struct {
+    uint8_t version_ihl;
+    uint8_t tos;
+    uint16_t total_len;
+    uint16_t id;
+    uint16_t offset;
+    uint8_t ttl;
+    uint8_t protocol;
+    uint16_t checksum;
+    uint32_t src;
+    uint32_t dst;
+} __attribute__((packed)) ipv4_wire_hdr_t;
 
-//     // If the target is on-link, ARP for it directly; otherwise ARP
-//     // for the gateway -- that's whose MAC actually goes in the frame.
-//     bool on_link = (dst_ip & ip_info.netmask.addr) == (ip_info.ip.addr & ip_info.netmask.addr);
-//     ip4_addr_t next_hop;
-//     next_hop.addr = on_link ? dst_ip : ip_info.gw.addr;
+typedef struct {
+    uint32_t magic;
+    uint32_t size;
+} __attribute__((packed)) probe_payload_t;
 
-//     struct netif *lwip_netif = esp_netif_get_netif_impl(netif);
-//     if (!lwip_netif) return false;
+typedef struct probe_context probe_context_t;
+typedef struct raw_pcb raw_pcb_t;
+typedef probe_result_t (*probe_fn_t)(void *ctx, uint16_t size, uint16_t *hint);
 
-//     struct eth_addr *eth_ret;
-//     const ip4_addr_t *ip_ret;
+struct probe_context {
+    raw_pcb_t *pcb;
+    struct netif *netif;
+    SemaphoreHandle_t event;
+    uint32_t src_addr;
+    uint32_t dst_addr;
+    uint16_t ip_id;
+    uint16_t sequence;
+    uint16_t expected_size;
+    uint16_t max_mtu;
+    uint16_t next_hop_mtu;
+    probe_result_t result;
+    int send_error;
+    bool awaiting_response;
+};
 
-//     if (etharp_find_addr(lwip_netif, &next_hop, &eth_ret, &ip_ret) >= 0) {
-//         memcpy(out_mac, eth_ret->addr, 6);
-//         return true;
-//     }
+typedef struct {
+    probe_context_t *ctx;
+    uint16_t size;
+    uint16_t sequence;
+    const uint8_t *packet;
+    size_t packet_len;
+    int error;
+} send_command_t;
 
-//     // Cold ARP cache -- force resolution via a dummy UDP send, which
-//     // routes through lwIP's normal ip_output() and triggers the ARP
-//     // request as a side effect. Discard the result; we only care
-//     // about the cache getting populated.
-//     int probe_sock = socket(AF_INET, SOCK_DGRAM, 0);
-//     if (probe_sock >= 0) {
-//         struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = dst_ip };
-//         sendto(probe_sock, "", 1, 0, (struct sockaddr *)&dst, sizeof(dst));
-//         close(probe_sock);
-//     }
+static uint16_t checksum(const void *data, size_t len)
+{
+    const uint8_t *bytes = data;
+    uint32_t sum = 0;
+    while (len >= 2) {
+        sum += ((uint16_t)bytes[0] << 8) | bytes[1];
+        bytes += 2;
+        len -= 2;
+    }
+    if (len != 0) sum += (uint16_t)bytes[0] << 8;
+    while (sum >> 16) sum = (sum & 0xffffU) + (sum >> 16);
+    return (uint16_t)~sum;
+}
 
-//     int64_t deadline = esp_timer_get_time() + (int64_t)PMTUD_ARP_WAIT_MS * 1000;
-//     while (esp_timer_get_time() < deadline) {
-//         if (etharp_find_addr(lwip_netif, &next_hop, &eth_ret, &ip_ret) >= 0) {
-//             memcpy(out_mac, eth_ret->addr, 6);
-//             return true;
-//         }
-//         vTaskDelay(pdMS_TO_TICKS(50));
-//     }
-//     return false;
-// }
+static bool build_probe_packet(uint8_t *packet, size_t capacity, size_t *packet_len,
+                               uint32_t src_addr, uint32_t dst_addr, uint16_t size,
+                               uint16_t ip_id, uint16_t sequence)
+{
+    if (!packet || !packet_len || size < PMTUD_MIN_MTU || size > PMTUD_MAX_MTU ||
+        capacity < size) return false;
 
-// // Builds a full Ethernet+IP+ICMP frame with DF set in the IP header
-// // and hands it directly to the L2TAP fd, same as rfc2544_engine's
-// // raw-frame path -- lwIP's socket layer has no way to set DF itself,
-// // so this bypasses it entirely rather than trying IP_HDRINCL (which
-// // lwIP's BSD socket shim doesn't implement either).
-// //
-// // FILL IN: field names in ipv4_hdr_t below -- match to net_headers.h.
-// static bool send_probe(int fd_tx, const uint8_t our_mac[6], const uint8_t gw_mac[6],
-//                         uint32_t src_ip, uint32_t dst_ip,
-//                         uint16_t ip_total_len, uint16_t id, uint16_t seq)
-// {
-//     uint16_t icmp_len = ip_total_len - PMTUD_ASSUMED_IP_HDR;
-//     size_t wire_len = sizeof(struct eth_hdr) + ip_total_len;
-//     if (wire_len < 60) wire_len = 60;
+    memset(packet, 0, size);
+    ipv4_wire_hdr_t *ip = (ipv4_wire_hdr_t *)packet;
+    ip->version_ihl = 0x45;
+    ip->total_len = htons(size);
+    ip->id = htons(ip_id);
+    ip->offset = htons(0x4000); /* Don't Fragment */
+    ip->ttl = PMTUD_TTL;
+    ip->protocol = IP_PROTO_ICMP;
+    ip->src = src_addr;
+    ip->dst = dst_addr;
+    ip->checksum = htons(checksum(ip, sizeof(*ip)));
 
-//     uint8_t *frame = calloc(1, wire_len);
-//     if (!frame) return false;
+    uint8_t *icmp = packet + PMTUD_IP_HEADER_LEN;
+    icmp[0] = ICMP_TYPE_ECHO_REQUEST;
+    icmp[1] = 0;
+    uint16_t wire_id = htons(ip_id);
+    uint16_t wire_seq = htons(sequence);
+    memcpy(icmp + 4, &wire_id, sizeof(wire_id));
+    memcpy(icmp + 6, &wire_seq, sizeof(wire_seq));
+    probe_payload_t payload = { .magic = htonl(PMTUD_MAGIC), .size = htonl(size) };
+    memcpy(icmp + 8, &payload, sizeof(payload));
+    uint16_t icmp_sum = htons(checksum(icmp, size - PMTUD_IP_HEADER_LEN));
+    memcpy(icmp + 2, &icmp_sum, sizeof(icmp_sum));
+    *packet_len = size;
+    return true;
+}
 
-//     struct eth_hdr *eh = (struct eth_hdr *)frame;
-//     memcpy(eh->dest.addr, gw_mac, 6);
-//     memcpy(eh->src.addr, our_mac, 6);
-//     eh->type = htons(ETHTYPE_IP);
+/* Parses the full IPv4 packet delivered to lwIP's IPv4 raw callback. */
+static probe_result_t parse_icmp_packet(const uint8_t *packet, size_t packet_len,
+                                        uint32_t local_addr, uint32_t target_addr,
+                                        uint16_t ip_id, uint16_t sequence,
+                                        uint16_t expected_size, uint16_t *mtu)
+{
+    if (!packet || packet_len < sizeof(ipv4_wire_hdr_t)) return PROBE_IGNORE;
+    const ipv4_wire_hdr_t *outer = (const ipv4_wire_hdr_t *)packet;
+    size_t outer_hdr_len = (outer->version_ihl & 0x0fU) * 4U;
+    uint16_t outer_len = ntohs(outer->total_len);
+    if ((outer->version_ihl >> 4) != 4 || outer_hdr_len < sizeof(*outer) ||
+        outer_hdr_len > packet_len || outer_len < outer_hdr_len + sizeof(icmp_echo_hdr_t) ||
+        outer_len > packet_len || outer->protocol != IP_PROTO_ICMP ||
+        outer->dst != local_addr || checksum(packet, outer_hdr_len) != 0) return PROBE_IGNORE;
+    const uint8_t *icmp = packet + outer_hdr_len;
+    size_t len = outer_len - outer_hdr_len;
+    if (checksum(icmp, len) != 0) return PROBE_IGNORE;
 
-//     ipv4_hdr_t *iph = (ipv4_hdr_t *)(frame + sizeof(struct eth_hdr));
-//     iph->ver_ihl = (4 << 4) | 5;
-//     iph->tos         = 0;
-//     iph->total_len   = htons(ip_total_len);
-//     iph->id          = htons(id);
-//     iph->flags_frag  = htons(0x4000); // DF set, no fragment offset
-//     iph->ttl         = PMTUD_TTL;
-//     iph->protocol    = IPPROTO_ICMP;
-//     iph->checksum    = 0;
-//     iph->src_addr    = src_ip;
-//     iph->dst_addr    = dst_ip;
-//     iph->checksum    = inet_checksum(iph, PMTUD_ASSUMED_IP_HDR);
+    if (icmp[0] == ICMP_TYPE_ECHO_REPLY && icmp[1] == 0 &&
+        outer->src == target_addr) {
+        uint16_t id, seq;
+        memcpy(&id, icmp + 4, sizeof(id));
+        memcpy(&seq, icmp + 6, sizeof(seq));
+        if (ntohs(id) != ip_id || ntohs(seq) != sequence || outer_len != expected_size ||
+            len < sizeof(icmp_echo_hdr_t) + sizeof(probe_payload_t)) return PROBE_IGNORE;
+        probe_payload_t payload;
+        memcpy(&payload, icmp + sizeof(icmp_echo_hdr_t), sizeof(payload));
+        if (ntohl(payload.magic) != PMTUD_MAGIC || ntohl(payload.size) != expected_size)
+            return PROBE_IGNORE;
+        return PROBE_OK;
+    }
 
-//     icmp_echo_hdr_t *icmp = (icmp_echo_hdr_t *)((uint8_t *)iph + PMTUD_ASSUMED_IP_HDR);
-//     icmp->type     = ICMP_TYPE_ECHO_REQUEST;
-//     icmp->code     = 0;
-//     icmp->checksum = 0;
-//     icmp->id       = id;
-//     icmp->seq      = seq;
-//     icmp->checksum = inet_checksum(icmp, icmp_len);
+    if (icmp[0] != ICMP_TYPE_DEST_UNREACH || icmp[1] != ICMP_CODE_FRAG_NEEDED ||
+        len < sizeof(icmp_frag_needed_hdr_t) + sizeof(ipv4_wire_hdr_t) + sizeof(icmp_echo_hdr_t))
+        return PROBE_IGNORE;
 
-//     bool ok = write(fd_tx, frame, wire_len) >= 0;
-//     if (!ok) ESP_LOGW(TAG, "raw send failed: %s", strerror(errno));
-//     free(frame);
-//     return ok;
-// }
+    const ipv4_wire_hdr_t *quoted = (const ipv4_wire_hdr_t *)(icmp + sizeof(icmp_frag_needed_hdr_t));
+    size_t quoted_hdr_len = (quoted->version_ihl & 0x0fU) * 4U;
+    if ((quoted->version_ihl >> 4) != 4 || quoted_hdr_len < sizeof(*quoted) ||
+        len < sizeof(icmp_frag_needed_hdr_t) + quoted_hdr_len + sizeof(icmp_echo_hdr_t) ||
+        quoted->protocol != IP_PROTO_ICMP || quoted->src != local_addr || quoted->dst != target_addr ||
+        ntohs(quoted->id) != ip_id || (ntohs(quoted->offset) & 0x4000U) == 0 ||
+        checksum(quoted, quoted_hdr_len) != 0) return PROBE_IGNORE;
 
-// // Blocking, single-shot receive with timeout -- PMTUD runs on-demand
-// // rather than keeping a persistent RX task like rfc2544_engine does,
-// // since only one probe is ever outstanding at a time.
-// static pmtud_probe_result_t recv_probe_result(int fd_rx, uint16_t id, uint16_t seq,
-//                                                int64_t deadline_us, uint16_t *out_next_hop_mtu)
-// {
-//     uint8_t buf[1600];
-//     while (true) {
-//         int64_t remaining_us = deadline_us - esp_timer_get_time();
-//         if (remaining_us <= 0) return PMTUD_PROBE_NO_RESPONSE;
+    uint16_t quoted_len = ntohs(quoted->total_len);
+    if (quoted_len != expected_size || quoted_len < quoted_hdr_len + sizeof(icmp_echo_hdr_t))
+        return PROBE_IGNORE;
+    const uint8_t *quoted_icmp = (const uint8_t *)quoted + quoted_hdr_len;
+    if (quoted_icmp[0] != ICMP_TYPE_ECHO_REQUEST || quoted_icmp[1] != 0)
+        return PROBE_IGNORE;
+    uint16_t id, seq;
+    memcpy(&id, quoted_icmp + 4, sizeof(id));
+    memcpy(&seq, quoted_icmp + 6, sizeof(seq));
+    if (ntohs(id) != ip_id || ntohs(seq) != sequence) return PROBE_IGNORE;
 
-//         fd_set rfds;
-//         FD_ZERO(&rfds);
-//         FD_SET(fd_rx, &rfds);
-//         struct timeval tv = { .tv_sec = remaining_us / 1000000, .tv_usec = remaining_us % 1000000 };
-//         int sel = select(fd_rx + 1, &rfds, NULL, NULL, &tv);
-//         if (sel <= 0) return PMTUD_PROBE_NO_RESPONSE;
+    const icmp_frag_needed_hdr_t *frag = (const icmp_frag_needed_hdr_t *)icmp;
+    if (mtu) *mtu = ntohs(frag->next_hop_mtu);
+    return PROBE_TOO_BIG;
+}
 
-//         int n = read(fd_rx, buf, sizeof(buf));
-//         if (n < (int)(sizeof(struct eth_hdr) + PMTUD_ASSUMED_IP_HDR + 1)) continue;
+static bool discover_with_probe(probe_fn_t probe, void *ctx, uint16_t max_mtu,
+                                uint16_t *found_mtu)
+{
+    if (max_mtu < PMTUD_MIN_MTU) return false;
+    uint16_t hint = 0;
+    probe_result_t floor = probe(ctx, PMTUD_MIN_MTU, &hint);
+    if (floor != PROBE_OK) return false;
 
-//         const ipv4_hdr_t *ip = (const ipv4_hdr_t *)(buf + sizeof(struct eth_hdr));
-//         int ip_hdr_len = ipv4_hdr_len(ip);
-//         int ip_total = n - (int)sizeof(struct eth_hdr);
-//         if (ip_total < ip_hdr_len + 1) continue;
+    if (max_mtu == PMTUD_MIN_MTU) {
+        *found_mtu = PMTUD_MIN_MTU;
+        return true;
+    }
+    probe_result_t ceiling = probe(ctx, max_mtu, &hint);
+    if (ceiling == PROBE_OK) {
+        *found_mtu = max_mtu;
+        return true;
+    }
+    if (ceiling != PROBE_TOO_BIG) return false; /* Silence is not evidence. */
 
-//         const uint8_t *icmp = (const uint8_t *)ip + ip_hdr_len;
-//         int icmp_len = ip_total - ip_hdr_len;
+    uint16_t low = PMTUD_MIN_MTU;
+    uint16_t high = max_mtu; /* Exclusive failing bound established by this response. */
+    if (hint >= PMTUD_MIN_MTU && hint < high) high = (uint16_t)(hint + 1);
 
-//         if (icmp[0] == ICMP_TYPE_ECHO_REPLY && icmp_len >= (int)sizeof(icmp_echo_hdr_t)) {
-//             const icmp_echo_hdr_t *reply = (const icmp_echo_hdr_t *)icmp;
-//             if (reply->id == id && reply->seq == seq) return PMTUD_PROBE_OK;
-//             continue;
-//         }
+    for (unsigned i = 0; i < PMTUD_MAX_PROBES && high > low + 1U; ++i) {
+        uint16_t candidate = (uint16_t)(low + (high - low) / 2);
+        hint = 0;
+        probe_result_t r = probe(ctx, candidate, &hint);
+        if (r == PROBE_OK) {
+            low = candidate;
+        } else if (r == PROBE_TOO_BIG) {
+            high = candidate;
+            if (hint >= PMTUD_MIN_MTU && hint < high) high = (uint16_t)(hint + 1);
+        } else {
+            return false;
+        }
+    }
+    if (high != (uint16_t)(low + 1)) return false;
+    *found_mtu = low;
+    return true;
+}
 
-//         if (icmp[0] == ICMP_TYPE_DEST_UNREACH && icmp[1] == ICMP_CODE_FRAG_NEEDED &&
-//             icmp_len >= (int)sizeof(icmp_frag_needed_hdr_t)) {
-//             const icmp_frag_needed_hdr_t *frag = (const icmp_frag_needed_hdr_t *)icmp;
-//             *out_next_hop_mtu = ntohs(frag->next_hop_mtu);
-//             return PMTUD_PROBE_TOO_BIG;
-//         }
-//         // anything else -- keep waiting until the deadline
-//     }
-// }
+static u8_t raw_receive(void *arg, raw_pcb_t *pcb, struct pbuf *p, const ip_addr_t *src)
+{
+    (void)pcb;
+    probe_context_t *ctx = arg;
+    uint16_t mtu = 0;
+    if (p->tot_len > PMTUD_MAX_MTU) return 0;
+    uint8_t *buf = malloc(p->tot_len);
+    if (!buf) return 0;
+    u16_t copied = pbuf_copy_partial(p, buf, p->tot_len, 0);
+    probe_result_t r = copied == p->tot_len
+        ? parse_icmp_packet(buf, p->tot_len, ctx->src_addr, ctx->dst_addr,
+                            ctx->ip_id, ctx->sequence, ctx->expected_size, &mtu)
+        : PROBE_IGNORE;
+    free(buf);
+    if (r != PROBE_OK && r != PROBE_TOO_BIG) return 0;
+    if (r == PROBE_OK && ip4_addr_get_u32(ip_2_ip4(src)) != ctx->dst_addr) return 0;
+    if (!ctx->awaiting_response) return 0;
+    ctx->awaiting_response = false;
+    ctx->result = r;
+    ctx->next_hop_mtu = mtu;
+    xSemaphoreGive(ctx->event);
+    pbuf_free(p);
+    return 1;
+}
 
-// static pmtud_probe_result_t probe_size(int fd_tx, int fd_rx, const uint8_t our_mac[6], const uint8_t gw_mac[6],
-//                                         uint32_t src_ip, uint32_t dst_ip,
-//                                         uint16_t size, uint16_t id, uint16_t *seq,
-//                                         uint16_t *out_next_hop_mtu)
-// {
-//     (*seq)++;
-//     if (!send_probe(fd_tx, our_mac, gw_mac, src_ip, dst_ip, size, id, *seq)) {
-//         return PMTUD_PROBE_NO_RESPONSE;
-//     }
-//     int64_t deadline = esp_timer_get_time() + (int64_t)PMTUD_PROBE_TIMEOUT_MS * 1000;
-//     return recv_probe_result(fd_rx, id, *seq, deadline, out_next_hop_mtu);
-// }
+static void setup_pcb(void *arg)
+{
+    probe_context_t *ctx = arg;
+    if (!netif_is_up(ctx->netif) || !netif_is_link_up(ctx->netif) ||
+        ip4_addr_get_u32(netif_ip4_addr(ctx->netif)) != ctx->src_addr) {
+        ctx->send_error = ENETDOWN;
+        return;
+    }
+    ctx->max_mtu = ctx->netif->mtu < PMTUD_MAX_MTU ? ctx->netif->mtu : PMTUD_MAX_MTU;
+    if (ctx->max_mtu < PMTUD_MIN_MTU) {
+        ctx->send_error = EINVAL;
+        return;
+    }
+    ctx->pcb = raw_new_ip_type(IPADDR_TYPE_V4, IP_PROTO_ICMP);
+    if (!ctx->pcb) {
+        ctx->send_error = ENOMEM;
+    } else {
+        raw_bind_netif(ctx->pcb, ctx->netif);
+        raw_set_flags(ctx->pcb, RAW_FLAGS_HDRINCL);
+        raw_recv(ctx->pcb, raw_receive, ctx);
+    }
+}
 
-// void pmtud_discover(netdiag_pmtud_result_t *out)
-// {
-//     netdiag_pmtud_result_t result = { .ran = true };
+static void send_probe_on_core(void *arg)
+{
+    send_command_t *cmd = arg;
+    probe_context_t *ctx = cmd->ctx;
+    ctx->expected_size = cmd->size;
+    ctx->sequence = cmd->sequence;
+    ctx->result = PROBE_TIMEOUT;
+    ctx->next_hop_mtu = 0;
+    ctx->awaiting_response = false;
+    while (xSemaphoreTake(ctx->event, 0) == pdTRUE) { }
+    if (!netif_is_up(ctx->netif) || !netif_is_link_up(ctx->netif) ||
+        ip4_addr_get_u32(netif_ip4_addr(ctx->netif)) != ctx->src_addr) {
+        cmd->error = ENETDOWN;
+        return;
+    }
+    if (cmd->size > ctx->netif->mtu) {
+        cmd->error = EMSGSIZE;
+        return;
+    }
+    /* Packet already contains IPv4; reserve room for Ethernet/ARP output. */
+    struct pbuf *p = pbuf_alloc(PBUF_LINK, cmd->packet_len, PBUF_RAM);
+    if (!p || pbuf_take(p, cmd->packet, cmd->packet_len) != ERR_OK) {
+        if (p) pbuf_free(p);
+        cmd->error = ENOMEM;
+        return;
+    }
+    ip_addr_t dst, src;
+    ip4_addr_t dst4 = { .addr = ctx->dst_addr }, src4 = { .addr = ctx->src_addr };
+    ip_addr_copy_from_ip4(dst, dst4);
+    ip_addr_copy_from_ip4(src, src4);
+    ctx->awaiting_response = true;
+    err_t err = raw_sendto_if_src(ctx->pcb, p, &dst, ctx->netif, &src);
+    pbuf_free(p);
+    if (err != ERR_OK) {
+        ctx->awaiting_response = false;
+        cmd->error = EIO;
+    }
+}
 
-//     // FILL IN: swap for however `connect` exposes the active
-//     // esp_netif_t* (e.g. connect_get_netif()) instead of this.
-//     esp_netif_t *netif = esp_netif_get_default_netif();
-//     if (!netif) {
-//         result.error = ENODEV;
-//         if (out) *out = result;
-//         return;
-//     }
+static void stop_waiting_on_core(void *arg)
+{
+    probe_context_t *ctx = arg;
+    ctx->awaiting_response = false;
+}
 
-//     struct sockaddr_in dest = { .sin_family = AF_INET };
-//     inet_pton(AF_INET, PMTUD_TARGET_HOST, &dest.sin_addr);
-//     uint32_t dst_ip = dest.sin_addr.s_addr;
+static void remove_pcb(void *arg)
+{
+    probe_context_t *ctx = arg;
+    if (ctx->pcb) {
+        raw_remove(ctx->pcb);
+        ctx->pcb = NULL;
+    }
+}
 
-//     esp_netif_ip_info_t ip_info;
-//     if (esp_netif_get_ip_info(netif, &ip_info) != ESP_OK) {
-//         result.error = ENODEV;
-//         if (out) *out = result;
-//         return;
-//     }
-//     uint32_t src_ip = ip_info.ip.addr;
+static probe_result_t active_probe(void *arg, uint16_t size, uint16_t *hint)
+{
+    probe_context_t *ctx = arg;
+    for (unsigned attempt = 0; attempt <= PMTUD_TIMEOUT_RETRIES; ++attempt) {
+        uint16_t sequence = (uint16_t)(ctx->sequence + 1);
+        uint8_t *packet = malloc(size);
+        if (!packet) {
+            ctx->send_error = ENOMEM;
+            return PROBE_SEND_ERROR;
+        }
+        size_t packet_len;
+        if (!build_probe_packet(packet, size, &packet_len, ctx->src_addr, ctx->dst_addr,
+                                size, ctx->ip_id, sequence)) {
+            free(packet);
+            ctx->send_error = EINVAL;
+            return PROBE_SEND_ERROR;
+        }
+        send_command_t cmd = { .ctx = ctx, .size = size, .sequence = sequence,
+                               .packet = packet, .packet_len = packet_len };
+        err_t err = tcpip_callback_wait(send_probe_on_core, &cmd);
+        free(packet);
+        if (err != ERR_OK || cmd.error) {
+            ctx->send_error = cmd.error ? cmd.error : EIO;
+            return PROBE_SEND_ERROR;
+        }
+        TickType_t wait_ticks = pdMS_TO_TICKS(PMTUD_TIMEOUT_MS);
+        if (wait_ticks == 0) wait_ticks = 1;
+        if (xSemaphoreTake(ctx->event, wait_ticks) == pdTRUE) {
+            if (hint) *hint = ctx->next_hop_mtu;
+            return ctx->result;
+        }
+        (void)tcpip_callback_wait(stop_waiting_on_core, ctx);
+    }
+    return PROBE_TIMEOUT;
+}
 
-//     uint8_t our_mac[6], gw_mac[6];
-//     if (esp_netif_get_mac(netif, our_mac) != ESP_OK) {
-//         result.error = ENODEV;
-//         if (out) *out = result;
-//         return;
-//     }
-//     if (!resolve_gateway_mac(netif, dst_ip, gw_mac)) {
-//         ESP_LOGW(TAG, "PMTUD: couldn't resolve gateway MAC via ARP");
-//         result.error = EHOSTUNREACH;
-//         if (out) *out = result;
-//         return;
-//     }
+void pmtud_discover(netdiag_pmtud_result_t *out)
+{
+    netdiag_pmtud_result_t result = { .ran = true };
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
+    esp_netif_ip_info_t ip_info;
+    if (!netif || esp_netif_get_ip_info(netif, &ip_info) != ESP_OK || ip_info.ip.addr == 0) {
+        result.error = ENODEV;
+        goto done;
+    }
 
-//     int fd_rx = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
-//     if (fd_rx < 0) {
-//         ESP_LOGE(TAG, "L2TAP open (RX) failed: %s", strerror(errno));
-//         result.error = errno;
-//         if (out) *out = result;
-//         return;
-//     }
-//     ioctl(fd_rx, L2TAP_S_INTF_DEVICE, "ETH_DEF");
-//     uint16_t ethertype_filter = ETHTYPE_IP;
-//     ioctl(fd_rx, L2TAP_S_RCV_FILTER, &ethertype_filter);
+    probe_context_t ctx = {0};
+    ctx.netif = esp_netif_get_netif_impl(netif);
+    ctx.src_addr = ip_info.ip.addr;
+    if (!ctx.netif) {
+        result.error = ENODEV;
+        goto done;
+    }
+    ip4_addr_t target;
+    if (!ip4addr_aton(PMTUD_TARGET_HOST, &target)) {
+        result.error = EINVAL;
+        goto done;
+    }
+    ctx.dst_addr = ip4_addr_get_u32(&target);
+    ctx.ip_id = (uint16_t)esp_random();
+    ctx.sequence = (uint16_t)esp_random();
+    ctx.event = xSemaphoreCreateBinary();
+    if (!ctx.event) {
+        result.error = ENOMEM;
+        goto done;
+    }
 
-//     int fd_tx = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
-//     if (fd_tx < 0) {
-//         ESP_LOGE(TAG, "L2TAP open (TX) failed: %s", strerror(errno));
-//         result.error = errno;
-//         close(fd_rx);
-//         if (out) *out = result;
-//         return;
-//     }
-//     ioctl(fd_tx, L2TAP_S_INTF_DEVICE, "ETH_DEF");
+    if (tcpip_callback_wait(setup_pcb, &ctx) != ERR_OK) {
+        result.error = EIO;
+        goto cleanup;
+    }
+    if (!ctx.pcb) {
+        result.error = ctx.send_error ? ctx.send_error : EIO;
+        goto cleanup;
+    }
 
-//     uint16_t id = (uint16_t)esp_random();
-//     uint16_t seq = 0;
-//     uint16_t next_hop_mtu = 0;
+    uint16_t mtu = 0;
+    if (discover_with_probe(active_probe, &ctx, ctx.max_mtu, &mtu)) {
+        result.ok = true;
+        result.pmtu = mtu;
+    } else {
+        result.error = ctx.send_error ? ctx.send_error : ETIMEDOUT;
+    }
 
-//     // Floor probe: if even the universally-guaranteed minimum gets
-//     // no response, fail now rather than searching further.
-//     if (probe_size(fd_tx, fd_rx, our_mac, gw_mac, src_ip, dst_ip,
-//                     PMTUD_MIN_MTU, id, &seq, &next_hop_mtu) != PMTUD_PROBE_OK) {
-//         ESP_LOGW(TAG, "PMTUD: no response at all to %s, even at the %d-byte floor -- "
-//                       "unreachable or ICMP blocked on the path", PMTUD_TARGET_HOST, PMTUD_MIN_MTU);
-//         result.error = ETIMEDOUT;
-//         close(fd_tx);
-//         close(fd_rx);
-//         if (out) *out = result;
-//         return;
-//     }
-
-//     uint32_t lo = PMTUD_MIN_MTU, hi = PMTUD_MAX_MTU;
-//     pmtud_probe_result_t top = probe_size(fd_tx, fd_rx, our_mac, gw_mac, src_ip, dst_ip,
-//                                            PMTUD_MAX_MTU, id, &seq, &next_hop_mtu);
-
-//     if (top == PMTUD_PROBE_OK) {
-//         lo = PMTUD_MAX_MTU;
-//     } else if (top == PMTUD_PROBE_TOO_BIG && next_hop_mtu >= PMTUD_MIN_MTU && next_hop_mtu <= PMTUD_MAX_MTU) {
-//         lo = next_hop_mtu;
-//         ESP_LOGI(TAG, "PMTUD: router reported next-hop MTU directly: %" PRIu32, lo);
-//     } else {
-//         hi = PMTUD_MAX_MTU - 1;
-//         for (int i = 0; i < PMTUD_BINARY_SEARCH_ITERATIONS && lo < hi; i++) {
-//             uint32_t mid = (lo + hi + 1) / 2;
-//             pmtud_probe_result_t r = probe_size(fd_tx, fd_rx, our_mac, gw_mac, src_ip, dst_ip,
-//                                                  mid, id, &seq, &next_hop_mtu);
-//             if (r == PMTUD_PROBE_OK) lo = mid; else hi = mid - 1;
-//         }
-//     }
-
-//     close(fd_tx);
-//     close(fd_rx);
-
-//     result.ok = true;
-//     result.pmtu = (uint16_t)lo;
-//     ESP_LOGI(TAG, "PMTUD to %s: %u bytes", PMTUD_TARGET_HOST, result.pmtu);
-
-//     if (out) *out = result;
-// }
+cleanup:
+    if (ctx.pcb) {
+        while (tcpip_callback_wait(remove_pcb, &ctx) != ERR_OK) vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    vSemaphoreDelete(ctx.event);
+done:
+    if (result.ok) {
+        ESP_LOGI(TAG, "PMTUD to %s: %u bytes", PMTUD_TARGET_HOST, result.pmtu);
+    } else if (result.ran) {
+        ESP_LOGW(TAG, "PMTUD to %s failed: errno=%d", PMTUD_TARGET_HOST, result.error);
+    }
+    if (out) *out = result;
+}
