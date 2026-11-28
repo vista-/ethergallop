@@ -8,6 +8,7 @@ Keep the MVP to:
 
 - Ethernet link and DHCPv4 lease state (`connect`)
 - IP diagnostic report (`netdiag`)
+- On-demand IPv4 ping, traceroute, and MTR probes (`route_probe`)
 - LLDP neighbor information (`lldp`)
 - A command trigger routed through the shared `diag_cmd` utility
 
@@ -40,12 +41,13 @@ Small reports are returned directly by Report reads and notifications. The root 
     "ipv4Configured": true,
     "dhcp": null,
     "netdiag": null,
-    "lldp": null
+    "lldp": null,
+    "routeProbe": null
   }
 }
 ```
 
-`data.dhcp`, `data.netdiag`, and `data.lldp` are `null` when unavailable. Link-down clears all three sections. All C fields are serialized explicitly; packed structs are not a wire format.
+`data.dhcp`, `data.netdiag`, `data.lldp`, and `data.routeProbe` are `null` when unavailable. Link-down clears the DHCP, netdiag, and LLDP sections. All C fields are serialized explicitly; packed structs are not a wire format.
 
 `version` is the wire-schema version; `revision` is an unsigned report revision represented as a JSON number. The `data` object has these fields:
 
@@ -53,6 +55,7 @@ Small reports are returned directly by Report reads and notifications. The root 
 - DHCP: `valid`, `ip`, `gateway`, `netmask`, `dnsMain`, `dnsBackup`, `leaseTimeS`, `renewTimeS`, `rebindTimeS`, `capportOptionPresent`, `capportOptionCaptive`, and `rawOptions`. Each raw option has `code`, `originalLength`, `truncated`, and lowercase hexadecimal `valueHex` (up to the captured 32 bytes).
 - Netdiag: `uptimeS`, `captivePortal` (`unknown`, `notDetected`, or `detected`), `pingGateway`, `ping1111`, `pingGoogle`, `tcpGoogle80`, `stun`, `externalIp`, and `pmtud`. Ping objects contain `ran`, `sent`, `received`, `lossPct`, `rttMinMs`, `rttAvgMs`, `rttMaxMs`, and `jitterMs`. TCP fields are `ran`, `ok`, `port`, `connectMs`; STUN fields are `ran`, `sent`, `received`, `outOfOrder`, `lossPct`, `outOfOrderPct`, the three `rtt*Ms` values, and `jitterMs`; external-IP fields are `ran`, `ipv4Ok`, `ipv6Ok`, `ipv4`, `ipv6`; PMTUD fields are `ran`, `ok`, `pmtu`, `error`.
 - LLDP: `ttlS`, `systemName`, `systemDescription`, `portDescription`, `pvidPresent`, and `pvid`.
+- Route probe: `active`, `mode` (`ping`, `traceroute`, or `mtr`), `target`, `round`, `errorCode`, and `hops`. Each hop has `ttl`, `status`, `responder`, `rttMs`, and `errorCode`. Status is `echoReply`, `ttlExceeded`, `destinationUnreachable`, `icmpError`, `timeout`, `sendError`, or `resolveError`. Empty `responder` and `rttMs=0` mean no response was captured. `errorCode=0` means no error; nonzero values are the resolver's EAI code or a socket `errno`.
 
 Numeric measurements are JSON numbers. Empty DHCP DNS and external-IP strings mean no address was captured. Check each diagnostic `ran` flag before interpreting its result.
 
@@ -80,6 +83,26 @@ The BLE service uses these transport-independent sources:
 - `netdiag_copy_report()` exposes a consistent copy of the last diagnostic pass, and `netdiag_register_report_cb()` signals publication (including a partial captive-portal report).
 - `lldp_copy_neighbor()` and `lldp_register_neighbor_cb()` expose and signal the expiring LLDP snapshot.
 - `diag_cmd_run("netdiag")` queues a manual netdiag pass and returns immediately.
+- `route_probe_ping(host, ttl)`, `route_probe_traceroute(host)`, and `route_probe_mtr(host)` queue one probe, one trace, or continuous MTR. `route_probe_stop()` stops MTR.
+
+### Ping, traceroute, and MTR
+
+The secured Command characteristic accepts these exact ASCII writes. Negotiate an ATT MTU of at least 267 bytes to send the maximum 253-byte DNS name.
+
+| Write | Behavior |
+|---|---|
+| `ping <host> <ttl>` | Send one IPv4 ICMP Echo probe with TTL 1–255 |
+| `traceroute <host>` | Probe TTLs 1–128 sequentially; stop on Echo Reply or Destination Unreachable |
+| `mtr <host>` | Start repeated 1-second probe rounds |
+| `stop` | Stop an active MTR |
+
+The existing seven-byte `netdiag` command remains supported. An ATT success means the request was queued, not completed. A second ping/trace/MTR request is rejected while one is active. Results arrive asynchronously in `data.routeProbe` through Report notifications and existing chunking.
+
+Ping and traceroute resolve IPv4 addresses and IPv4 DNS names only. IPv6 is unsupported. Each probe waits up to one second. Traceroute can take up to 128 seconds when every hop times out; timeouts remain in `hops`. ICMP Time Exceeded replies are reported as `ttlExceeded`, not as Echo Reply or timeout.
+
+MTR sends one probe per TTL in parallel, then publishes a new Report round every second. Its first round probes TTLs 1–128 to discover the terminal hop, but reports only hops through that terminal TTL. Later rounds probe only TTLs 1 through that hop. If the terminal response is missing in a round, the next round probes through TTL 128 again to rediscover a changed route. The first Echo Reply or Destination Unreachable marks the terminal hop. MTR stops when the client writes `stop` or BLE disconnects. Negotiate MTU 517 for fastest large-report transfer.
+
+MTR increments `round` once per published round. Since Report revisions change every second, discard any chunk set whose revision becomes stale and fetch the latest descriptor again.
 
 UART remains available for development: `list` and `run <name>` through `diag_console`.
 
@@ -131,6 +154,7 @@ The firmware protocol is defined above. The static MVP passkey is not suitable f
 
 - [`connect.h`](../components/connect/include/connect.h): link events and DHCP detail API
 - [`netdiag.h`](../components/netdiag/include/netdiag.h): report fields/status and netdiag API
+- [`route_probe.h`](../components/netdiag/include/route_probe.h), [`route_probe.c`](../components/netdiag/route_probe.c): IPv4 ping, traceroute, MTR services and result states
 - [`netdiag.c`](../components/netdiag/netdiag.c): pass order, partial-report behavior, and `netdiag` command registration
 - [`captive_portal.c`](../components/netdiag/captive_portal.c): captive status logic
 - [`lldp.h`](../components/lldp/include/lldp.h), [`lldp.c`](../components/lldp/lldp.c): LLDP snapshot and receive path

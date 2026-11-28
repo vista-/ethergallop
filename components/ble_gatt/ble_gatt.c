@@ -1,12 +1,13 @@
+#include "esp_log_level.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
-#define LOG_LOCAL_LEVEL ESP_LOG_DEBUG
 #include "ble_gatt.h"
 #include "connect.h"
 #include "diag_cmd.h"
 #include "lldp.h"
 #include "netdiag.h"
+#include "route_probe.h"
 #include "cJSON.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -26,7 +27,8 @@
 #include "store/config/ble_store_config.h"
 #include "os/os_mbuf.h"
 
-#define REPORT_JSON_MAX 8192
+#define REPORT_JSON_MAX 24576
+#define COMMAND_MAX 264
 #define CHUNK_HEADER_SIZE 12
 #define CONTROL_REQUEST_SIZE 6
 #define BLE_SHARED_PASSKEY 123456
@@ -53,6 +55,7 @@ typedef enum {
     BLE_EVENT_GOT_IP,
     BLE_EVENT_NETDIAG,
     BLE_EVENT_LLDP,
+    BLE_EVENT_ROUTE_PROBE,
     BLE_EVENT_REFRESH,
     BLE_EVENT_CHUNK,
 } ble_event_type_t;
@@ -309,15 +312,59 @@ static bool add_lldp(cJSON *parent, const lldp_neighbor_t *neighbor)
     return true;
 }
 
+static bool add_route_probe(cJSON *parent, const route_probe_report_t *report)
+{
+    cJSON *object = cJSON_CreateObject();
+    cJSON *hops = cJSON_CreateArray();
+    if (!object || !hops) {
+        cJSON_Delete(object);
+        cJSON_Delete(hops);
+        return false;
+    }
+    bool ok = add_bool(object, "active", report->active) &&
+              add_string(object, "mode", route_probe_mode_name(report->mode)) &&
+              add_string(object, "target", report->target) &&
+              add_number(object, "round", report->round) &&
+              add_number(object, "errorCode", report->error_code);
+    uint16_t count = report->hop_count < ROUTE_PROBE_MAX_HOPS ?
+                     report->hop_count : ROUTE_PROBE_MAX_HOPS;
+    for (uint16_t i = 0; ok && i < count; i++) {
+        const route_probe_hop_t *result = &report->hops[i];
+        cJSON *hop = cJSON_CreateObject();
+        if (!hop) {
+            ok = false;
+            break;
+        }
+        if (!add_number(hop, "ttl", result->ttl) ||
+            !add_string(hop, "status", route_probe_status_name(result->status)) ||
+            !add_string(hop, "responder", result->responder) ||
+            !add_number(hop, "rttMs", result->rtt_ms) ||
+            !add_number(hop, "errorCode", result->error_code) ||
+            !cJSON_AddItemToArray(hops, hop)) {
+            cJSON_Delete(hop);
+            ok = false;
+        }
+    }
+    if (ok && cJSON_AddItemToObject(object, "hops", hops)) hops = NULL;
+    else ok = false;
+    if (ok && cJSON_AddItemToObject(parent, "routeProbe", object)) object = NULL;
+    else ok = false;
+    cJSON_Delete(hops);
+    cJSON_Delete(object);
+    return ok;
+}
+
 static esp_err_t serialize_report(void)
 {
     connect_dhcp_detail_t dhcp;
     netdiag_report_t netdiag;
+    static route_probe_report_t route_probe;
     lldp_neighbor_t neighbor;
     bool link_up;
     bool have_ip;
     connect_copy_report_state(&link_up, &have_ip, &dhcp);
     bool has_report = netdiag_copy_report(&netdiag);
+    bool has_route_probe = route_probe_copy_report(&route_probe);
     lldp_copy_neighbor(&neighbor);
 
     cJSON *data = cJSON_CreateObject();
@@ -337,6 +384,10 @@ static esp_err_t serialize_report(void)
     if (ok) {
         if (link_up && neighbor.valid) ok = add_lldp(data, &neighbor);
         else ok = cJSON_AddNullToObject(data, "lldp") != NULL;
+    }
+    if (ok) {
+        if (has_route_probe) ok = add_route_probe(data, &route_probe);
+        else ok = cJSON_AddNullToObject(data, "routeProbe") != NULL;
     }
     if (!ok || !cJSON_PrintPreallocated(data, s_report_data, sizeof(s_report_data), false)) {
         cJSON_Delete(data);
@@ -427,18 +478,54 @@ static int command_access(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return BLE_ATT_ERR_UNLIKELY;
-    if (OS_MBUF_PKTLEN(ctxt->om) != 7) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    char command[7];
-    if (os_mbuf_copydata(ctxt->om, 0, sizeof(command), command) != 0) {
+    uint16_t command_len = OS_MBUF_PKTLEN(ctxt->om);
+    if (!command_len || command_len > COMMAND_MAX) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    char command[COMMAND_MAX + 1] = {0};
+    if (os_mbuf_copydata(ctxt->om, 0, command_len, command) != 0) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
-    if (memcmp(command, "netdiag", sizeof(command)) != 0) {
+    if (memchr(command, '\0', command_len)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+
+    esp_err_t err;
+    if (strcmp(command, "netdiag") == 0) {
+        err = diag_cmd_run("netdiag");
+    } else if (strcmp(command, "stop") == 0) {
+        err = route_probe_stop();
+    } else if (strncmp(command, "ping ", 5) == 0) {
+        char *host = command + 5;
+        char *space = strchr(host, ' ');
+        if (!space || space == host || !space[1] || strchr(space + 1, ' ')) {
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        }
+        *space++ = '\0';
+        unsigned ttl = 0;
+        for (char *digit = space; *digit; digit++) {
+            if (*digit < '0' || *digit > '9') return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            unsigned value = (unsigned)(*digit - '0');
+            if (ttl > (UINT8_MAX - value) / 10) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            ttl = ttl * 10 + value;
+        }
+        if (!ttl) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        err = route_probe_ping(host, (uint8_t)ttl);
+    } else if (strncmp(command, "traceroute ", 11) == 0) {
+        const char *host = command + 11;
+        if (!host[0] || strchr(host, ' ')) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        err = route_probe_traceroute(host);
+    } else if (strncmp(command, "mtr ", 4) == 0) {
+        const char *host = command + 4;
+        if (!host[0] || strchr(host, ' ')) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        err = route_probe_mtr(host);
+    } else {
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
-    esp_err_t err = diag_cmd_run("netdiag");
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Could not queue netdiag command: %s", esp_err_to_name(err));
-        return BLE_ATT_ERR_UNLIKELY;
+        ESP_LOGW(TAG, "Could not accept BLE command '%s': %s",
+                 command, esp_err_to_name(err));
+        return err == ESP_ERR_INVALID_STATE ?
+               (strcmp(command, "stop") == 0 ? BLE_ATT_ERR_VALUE_NOT_ALLOWED :
+                BLE_ATT_ERR_INSUFFICIENT_RES) :
+               err == ESP_ERR_INVALID_ARG ? BLE_ATT_ERR_VALUE_NOT_ALLOWED :
+               BLE_ATT_ERR_UNLIKELY;
     }
     return 0;
 }
@@ -669,6 +756,8 @@ static void report_task(void *arg)
                 break;
             case BLE_EVENT_LLDP:
                 break;
+            case BLE_EVENT_ROUTE_PROBE:
+                break;
             case BLE_EVENT_REFRESH:
                 break;
             case BLE_EVENT_CHUNK:
@@ -688,6 +777,7 @@ static void report_task(void *arg)
                      event.type, previous_revision, current_revision);
         }
         if (changed || event.type == BLE_EVENT_NETDIAG ||
+            event.type == BLE_EVENT_ROUTE_PROBE ||
             event.type == BLE_EVENT_REFRESH) {
             notify_snapshot();
         }
@@ -715,6 +805,12 @@ static void on_netdiag_report(void *ctx)
 static void on_lldp_neighbor(void *ctx)
 {
     ble_event_t event = { .type = BLE_EVENT_LLDP };
+    enqueue_event(&event);
+}
+
+static void on_route_probe_report(void *ctx)
+{
+    ble_event_t event = { .type = BLE_EVENT_ROUTE_PROBE };
     enqueue_event(&event);
 }
 
@@ -816,6 +912,15 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                      "active_conn_after=%u",
                      event->disconnect.conn.conn_handle, cleared_active,
                      previous_subscribed, subscribed_after, active_conn_after);
+            static route_probe_report_t probe_report;
+            if (route_probe_copy_report(&probe_report) && probe_report.active &&
+                probe_report.mode == ROUTE_PROBE_MODE_MTR) {
+                esp_err_t stop_err = route_probe_stop();
+                if (stop_err != ESP_OK) {
+                    ESP_LOGE(TAG, "Could not stop MTR after BLE disconnect: %s",
+                             esp_err_to_name(stop_err));
+                }
+            }
             start_advertising();
             return 0;
         }
@@ -985,7 +1090,7 @@ static void host_task(void *arg)
 
 esp_err_t ble_gatt_start(void)
 {
-    esp_log_level_set(TAG, ESP_LOG_DEBUG);
+    esp_log_level_set(TAG, ESP_LOG_INFO);
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) return err;
     err = nimble_port_init();
@@ -1018,7 +1123,7 @@ esp_err_t ble_gatt_start(void)
     ble_store_config_init();
 
     if (!refresh_report()) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(report_task, "ble_report", 6144, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(report_task, "ble_report", 8192, NULL, 5, NULL) != pdPASS) {
         vSemaphoreDelete(s_report_mutex);
         vQueueDelete(s_event_queue);
         s_report_mutex = NULL;
@@ -1029,6 +1134,7 @@ esp_err_t ble_gatt_start(void)
     err = connect_register_event_cb(on_connect_event, NULL);
     if (err == ESP_OK) err = netdiag_register_report_cb(on_netdiag_report, NULL);
     if (err == ESP_OK) err = lldp_register_neighbor_cb(on_lldp_neighbor, NULL);
+    if (err == ESP_OK) err = route_probe_register_report_cb(on_route_probe_report, NULL);
     if (err != ESP_OK) return err;
 
     nimble_port_freertos_init(host_task);

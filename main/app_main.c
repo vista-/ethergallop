@@ -4,6 +4,7 @@
 #include "rfc2544.h"
 #include "ptp_probe.h"
 #include "netdiag.h"
+#include "route_probe.h"
 #include "sfp_dom.h"
 #include "display_ui.h"
 #include "diag_console.h"
@@ -35,6 +36,7 @@ void app_main(void)
     // Event-driven: runs its first pass once GOT_IP fires, and again
     // on every subsequent lease after a link flap. Doesn't block.
     ESP_ERROR_CHECK(netdiag_start());
+    ESP_ERROR_CHECK(route_probe_start());
 
 #if CONFIG_IDF_TARGET_ESP32S3
     ESP_ERROR_CHECK(ble_gatt_start());
@@ -55,7 +57,7 @@ void app_main(void)
     // UART console: "list" shows every diag_cmd-registered on-demand
     // diagnostic (rfc2544/ptp/netdiag/sfp all register themselves
     // above), "run <name>" fires one manually regardless of whether
-    // its automatic link/IP-triggered run already happened. Stand-in
-    // for the BLE trigger planned later -- see diag_console.h.
+    // its automatic link/IP-triggered run already happened. BLE
+    // requests use the GATT Command characteristic.
     ESP_ERROR_CHECK(diag_console_start());
 }

@@ -1,3 +1,5 @@
+#include "driver/gpio.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_eth.h"
@@ -27,9 +29,9 @@
 #define W5500_PIN_MISO      12
 #define W5500_PIN_SCLK      13
 #define W5500_PIN_CS        14
-#define W5500_PIN_INT       -1 // no free GPIO on this board -- falls back to polling, see W5500_POLL_PERIOD_MS
-#define W5500_PIN_RST       -1 // no free GPIO on this board -- relies on the W5500 module's own power-on-reset
-#define W5500_SPI_CLOCK_MHZ 20 // W5500 supports faster depending on board layout/revision; start conservative
+#define W5500_PIN_INT       10 // no free GPIO on this board -- falls back to polling, see W5500_POLL_PERIOD_MS
+#define W5500_PIN_RST       9 // no free GPIO on this board -- relies on the W5500 module's own power-on-reset
+#define W5500_SPI_CLOCK_MHZ 33 // W5500 supports faster depending on board layout/revision; start conservative
 #define W5500_POLL_PERIOD_MS 10 // only used because W5500_PIN_INT is -1 above
 
 esp_eth_handle_t board_eth_init(void)
@@ -75,9 +77,13 @@ esp_eth_handle_t board_eth_init(void)
 
     esp_eth_config_t eth_cfg = ETH_DEFAULT_CONFIG(mac, phy);
     esp_eth_handle_t eth_handle = NULL;
+
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) ESP_ERROR_CHECK(isr_err);
     ESP_ERROR_CHECK(esp_eth_driver_install(&eth_cfg, &eth_handle));
 
-    uint8_t mac_addr[6] = { 0x02, 0x00, 0x00, 0x12, 0x34, 0x56 };
+    uint8_t mac_addr[6];
+    ESP_ERROR_CHECK(esp_read_mac(mac_addr, ESP_MAC_ETH));
 
     ESP_ERROR_CHECK(esp_eth_ioctl(eth_handle, ETH_CMD_S_MAC_ADDR, mac_addr));
 
