@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "driver/spi_master.h"
 #include "board_eth_init.h"
+#include "capture.h"
 
 // ============================================================
 // CONFIRMED pins for the LCD wiki 2.8" ESP32-S3 Display
@@ -90,6 +91,10 @@ esp_eth_handle_t board_eth_init(void)
     esp_eth_netif_glue_handle_t glue = esp_eth_new_netif_glue(eth_handle);
 
     ESP_ERROR_CHECK(esp_netif_attach(eth_netif, glue));
+
+    // Install passive capture hooks after the netif glue and before
+    // connect_start starts the Ethernet driver.
+    ESP_ERROR_CHECK(capture_init(eth_handle, eth_netif, mac));
     
     return eth_handle;
 }

@@ -17,6 +17,7 @@ typedef enum {
     CONNECT_EVENT_LINK_UP,   // physical link up -- IP not necessarily present yet
     CONNECT_EVENT_LINK_DOWN, // physical link down -- any prior IP is considered invalid
     CONNECT_EVENT_GOT_IP,    // DHCPv4 lease obtained -- IP-based tests may now run
+    CONNECT_EVENT_IP_LOST,   // IPv4 lease cleared while physical link remains up
 } connect_event_t;
 
 typedef void (*connect_event_cb_t)(connect_event_t event, void *ctx);
@@ -111,6 +112,17 @@ esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx);
  * Returns ESP_ERR_NO_MEM if its event group or RA task cannot be created.
  */
 esp_err_t connect_start(esp_eth_handle_t eth_handle);
+
+/** Request an asynchronous Ethernet interface transition. Returns
+ * ESP_ERR_INVALID_STATE while another connectivity operation is pending.
+ */
+esp_err_t connect_set_link(bool enabled);
+
+/** Clear the current IPv4 lease and restart DHCP while Ethernet remains enabled.
+ * The lease is reacquired asynchronously. Returns ESP_ERR_INVALID_STATE while
+ * another connectivity operation is pending.
+ */
+esp_err_t connect_flush_dhcp(void);
 
 /** Blocks until a DHCPv4 lease is obtained, or times out. Optional --
  *  most consumers should prefer connect_register_event_cb() instead,

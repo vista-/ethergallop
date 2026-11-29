@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "ble_gatt.h"
+#include "capture.h"
 #include "connect.h"
 #include "diag_cmd.h"
 #include "lldp.h"
@@ -32,6 +33,10 @@
 #define CHUNK_HEADER_SIZE 12
 #define CONTROL_REQUEST_SIZE 6
 #define BLE_SHARED_PASSKEY 123456
+#define CAPTURE_FRAGMENT_HEADER_SIZE 16
+#define CAPTURE_BATCH_MAX 1024
+#define CAPTURE_COLLECTION_MS 20
+#define CAPTURE_STATUS_SIZE 32
 
 void ble_store_config_init(void);
 
@@ -48,10 +53,17 @@ static const ble_uuid128_t s_command_uuid =
 static const ble_uuid128_t s_control_uuid =
     BLE_UUID128_INIT(0x04, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
                      0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
+static const ble_uuid128_t s_capture_status_uuid =
+    BLE_UUID128_INIT(0x05, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
+                     0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
+static const ble_uuid128_t s_capture_stream_uuid =
+    BLE_UUID128_INIT(0x06, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
+                     0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
 
 typedef enum {
     BLE_EVENT_LINK_UP,
     BLE_EVENT_LINK_DOWN,
+    BLE_EVENT_IP_LOST,
     BLE_EVENT_GOT_IP,
     BLE_EVENT_NETDIAG,
     BLE_EVENT_LLDP,
@@ -72,8 +84,16 @@ static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_authenticated_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_report_value_handle;
+static uint16_t s_capture_status_value_handle;
+static uint16_t s_capture_stream_value_handle;
 static bool s_subscribed;
 static bool s_authenticated;
+static bool s_capture_subscribed;
+static uint16_t s_capture_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static uint32_t s_capture_batch_sequence;
+static uint32_t s_capture_worker_session;
+static uint32_t s_connection_generation;
+static portMUX_TYPE s_capture_mux = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_ble_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_report_mutex;
 static char s_report_json[REPORT_JSON_MAX];
@@ -89,6 +109,10 @@ static int command_access(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg);
 static int control_access(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg);
+static int capture_status_access(uint16_t conn_handle, uint16_t attr_handle,
+                                 struct ble_gatt_access_ctxt *ctxt, void *arg);
+static int capture_stream_access(uint16_t conn_handle, uint16_t attr_handle,
+                                 struct ble_gatt_access_ctxt *ctxt, void *arg);
 static void put_u16_le(uint8_t *dst, uint16_t value);
 static void put_u32_le(uint8_t *dst, uint32_t value);
 
@@ -111,6 +135,19 @@ static const struct ble_gatt_chr_def s_characteristics[] = {
         .access_cb = control_access,
         .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
                  BLE_GATT_CHR_F_WRITE_AUTHEN,
+    },
+    {
+        .uuid = &s_capture_status_uuid.u,
+        .access_cb = capture_status_access,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                 BLE_GATT_CHR_F_READ_AUTHEN,
+        .val_handle = &s_capture_status_value_handle,
+    },
+    {
+        .uuid = &s_capture_stream_uuid.u,
+        .access_cb = capture_stream_access,
+        .flags = BLE_GATT_CHR_F_NOTIFY,
+        .val_handle = &s_capture_stream_value_handle,
     },
     {0},
 };
@@ -432,6 +469,25 @@ static bool connection_is_secure(uint16_t conn_handle, uint16_t *mtu)
     return desc.sec_state.encrypted && desc.sec_state.authenticated && desc.sec_state.bonded;
 }
 
+static void update_capture_transport(uint16_t conn_handle)
+{
+    bool subscribed;
+    uint16_t active_conn;
+    portENTER_CRITICAL(&s_ble_state_mux);
+    active_conn = s_conn_handle;
+    if (active_conn != conn_handle) {
+        portEXIT_CRITICAL(&s_ble_state_mux);
+        return;
+    }
+    subscribed = s_capture_subscribed && s_authenticated &&
+                 s_capture_subscription_conn_handle == conn_handle &&
+                 active_conn == conn_handle;
+    portEXIT_CRITICAL(&s_ble_state_mux);
+    uint16_t mtu = 0;
+    bool secure = subscribed && connection_is_secure(conn_handle, &mtu) && mtu > 3;
+    capture_transport_set_ready(secure, secure ? (uint32_t)mtu - 3 : 0);
+}
+
 static int append_chunk_descriptor(struct os_mbuf *om, uint16_t mtu)
 {
     size_t chunk_data = mtu > CHUNK_HEADER_SIZE + 3 ? mtu - CHUNK_HEADER_SIZE - 3 : 0;
@@ -487,8 +543,18 @@ static int command_access(uint16_t conn_handle, uint16_t attr_handle,
     if (memchr(command, '\0', command_len)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
 
     esp_err_t err;
-    if (strcmp(command, "netdiag") == 0) {
+    if (strcmp(command, "dhcp_flush") == 0) {
+        err = connect_flush_dhcp();
+    } else if (strcmp(command, "link_set 0") == 0) {
+        err = connect_set_link(false);
+    } else if (strcmp(command, "link_set 1") == 0) {
+        err = connect_set_link(true);
+    } else if (strcmp(command, "netdiag") == 0) {
         err = diag_cmd_run("netdiag");
+    } else if (strcmp(command, "capture_start") == 0) {
+        err = diag_cmd_run("capture_start");
+    } else if (strcmp(command, "capture_stop") == 0) {
+        err = diag_cmd_run("capture_stop");
     } else if (strcmp(command, "stop") == 0) {
         err = route_probe_stop();
     } else if (strncmp(command, "ping ", 5) == 0) {
@@ -600,6 +666,39 @@ static int control_access(uint16_t conn_handle, uint16_t attr_handle,
     return queued ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+static int capture_status_access(uint16_t conn_handle, uint16_t attr_handle,
+                                 struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
+    if (!connection_is_secure(conn_handle, NULL)) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+
+    capture_status_t status;
+    if (capture_copy_status(&status) != ESP_OK) return BLE_ATT_ERR_UNLIKELY;
+    uint8_t value[CAPTURE_STATUS_SIZE] = {0};
+    value[0] = 1;
+    value[1] = status.active ? 1 : 0;
+    put_u32_le(value + 4, status.session_id);
+    put_u32_le(value + 8, status.observed);
+    put_u32_le(value + 12, status.queued);
+    put_u32_le(value + 16, status.overflow_dropped);
+    put_u32_le(value + 20, status.transmitted);
+    put_u32_le(value + 24, status.transport_discarded);
+    put_u16_le(value + 28, status.queue_depth);
+    put_u16_le(value + 30, status.queue_capacity);
+    return os_mbuf_append(ctxt->om, value, sizeof(value)) == 0 ?
+           0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int capture_stream_access(uint16_t conn_handle, uint16_t attr_handle,
+                                 struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    return ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR ?
+           BLE_ATT_ERR_READ_NOT_PERMITTED : BLE_ATT_ERR_UNLIKELY;
+}
+
 static int send_notification(uint16_t conn_handle, const void *data, uint16_t length)
 {
     struct os_mbuf *om = ble_hs_mbuf_from_flat(data, length);
@@ -646,6 +745,217 @@ static void put_u32_le(uint8_t *dst, uint32_t value)
     dst[1] = (uint8_t)(value >> 8);
     dst[2] = (uint8_t)(value >> 16);
     dst[3] = (uint8_t)(value >> 24);
+}
+
+static void put_u64_le(uint8_t *dst, uint64_t value)
+{
+    for (unsigned i = 0; i < 8; i++) dst[i] = (uint8_t)(value >> (i * 8));
+}
+
+static bool capture_link_snapshot(uint16_t *conn_handle, uint32_t *generation,
+                                  uint16_t *mtu)
+{
+    bool ready;
+    portENTER_CRITICAL(&s_ble_state_mux);
+    *conn_handle = s_conn_handle;
+    *generation = s_connection_generation;
+    ready = s_capture_subscribed && s_authenticated &&
+            s_conn_handle != BLE_HS_CONN_HANDLE_NONE &&
+            s_capture_subscription_conn_handle == s_conn_handle;
+    portEXIT_CRITICAL(&s_ble_state_mux);
+    if (!ready || !connection_is_secure(*conn_handle, mtu)) return false;
+    return true;
+}
+
+static bool capture_link_still_valid(uint16_t conn_handle, uint32_t generation,
+                                     uint32_t session)
+{
+    uint32_t current_generation;
+    bool ready;
+    portENTER_CRITICAL(&s_ble_state_mux);
+    current_generation = s_connection_generation;
+    ready = s_conn_handle == conn_handle && s_authenticated && s_capture_subscribed &&
+            s_capture_subscription_conn_handle == conn_handle;
+    portEXIT_CRITICAL(&s_ble_state_mux);
+    return ready && current_generation == generation &&
+           capture_session_active(session) && connection_is_secure(conn_handle, NULL);
+}
+
+static size_t encode_capture_record(uint8_t *dst, const capture_record_t *record)
+{
+    put_u32_le(dst, record->sequence);
+    put_u64_le(dst + 4, record->timestamp_us);
+    uint32_t original_len = record->original_len;
+    put_u16_le(dst + 12, original_len > UINT16_MAX ? UINT16_MAX :
+               (uint16_t)original_len);
+    put_u16_le(dst + 14, record->captured_len);
+    dst[16] = record->direction;
+    dst[17] = record->truncated ? 1 : 0;
+    memcpy(dst + 18, record->bytes, record->captured_len);
+    return (size_t)18 + record->captured_len;
+}
+
+static int capture_notify_fragment(uint16_t conn_handle, uint32_t generation,
+                                   uint32_t session, uint32_t batch_sequence,
+                                   const uint8_t *batch, uint16_t total_len,
+                                   uint16_t offset, uint16_t payload_len)
+{
+    if (!capture_link_still_valid(conn_handle, generation, session)) return BLE_HS_ENOTCONN;
+    uint8_t frame[517];
+    frame[0] = 1;
+    frame[1] = (offset == 0 ? 1 : 0) |
+               ((uint32_t)offset + payload_len == total_len ? 2 : 0);
+    put_u32_le(frame + 2, session);
+    put_u32_le(frame + 6, batch_sequence);
+    put_u16_le(frame + 10, offset);
+    put_u16_le(frame + 12, total_len);
+    put_u16_le(frame + 14, 0);
+    memcpy(frame + CAPTURE_FRAGMENT_HEADER_SIZE, batch + offset, payload_len);
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(frame,
+        (uint16_t)(CAPTURE_FRAGMENT_HEADER_SIZE + payload_len));
+    if (!om) return BLE_HS_ENOMEM;
+    return ble_gatts_notify_custom(conn_handle, s_capture_stream_value_handle, om);
+}
+
+static void capture_stream_task(void *arg)
+{
+    (void)arg;
+    capture_record_t pending_record;
+    uint32_t pending_session = 0;
+    bool have_pending = false;
+    uint8_t batch[CAPTURE_BATCH_MAX];
+    for (;;) {
+        uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        uint16_t mtu = 0;
+        uint32_t generation = 0;
+        bool ready = capture_link_snapshot(&conn_handle, &generation, &mtu) && mtu > 3;
+        uint32_t max_payload = ready ? (uint32_t)mtu - 3 : 0;
+        if (!ready) {
+            if (have_pending) {
+                capture_account_batch(pending_session, 1, false);
+                have_pending = false;
+            }
+            have_pending = false;
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        uint32_t session = 0;
+        if (!have_pending) {
+            if (!capture_dequeue(&pending_record, &session)) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
+            pending_session = session;
+            have_pending = true;
+        }
+        if (!have_pending) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        session = pending_session;
+        if (!capture_session_active(session) ||
+            !capture_link_still_valid(conn_handle, generation, session)) {
+            capture_account_batch(session, 1, false);
+            have_pending = false;
+            continue;
+        }
+
+        size_t batch_len = 0;
+        uint32_t record_count = 0;
+        TickType_t collect_started = xTaskGetTickCount();
+        for (;;) {
+            capture_record_t record;
+            uint32_t record_session;
+            if (have_pending) {
+                record = pending_record;
+                record_session = pending_session;
+                have_pending = false;
+            } else if (!capture_dequeue(&record, &record_session)) {
+                TickType_t now = xTaskGetTickCount();
+                if (record_count && now - collect_started < pdMS_TO_TICKS(CAPTURE_COLLECTION_MS)) {
+                    vTaskDelay(pdMS_TO_TICKS(1));
+                    continue;
+                }
+                break;
+            }
+            if (record_session != session) {
+                pending_record = record;
+                pending_session = record_session;
+                have_pending = true;
+                break;
+            }
+            if (!capture_session_active(session)) {
+                capture_account_batch(session, record_count + 1, false);
+                record_count = 0;
+                batch_len = 0;
+                have_pending = false;
+                break;
+            }
+            size_t encoded_len = 18 + record.captured_len;
+            size_t target_len = max_payload > CAPTURE_FRAGMENT_HEADER_SIZE ?
+                                max_payload - CAPTURE_FRAGMENT_HEADER_SIZE : 1;
+            if (target_len > CAPTURE_BATCH_MAX) target_len = CAPTURE_BATCH_MAX;
+            if (record_count && batch_len + encoded_len > target_len) {
+                pending_record = record;
+                pending_session = record_session;
+                have_pending = true;
+                break;
+            }
+            if (encoded_len > sizeof(batch) - batch_len) {
+                pending_record = record;
+                pending_session = record_session;
+                have_pending = true;
+                break;
+            }
+            batch_len += encode_capture_record(batch + batch_len, &record);
+            record_count++;
+            if (batch_len >= target_len || batch_len >= sizeof(batch)) break;
+        }
+        if (!record_count) continue;
+
+        uint32_t batch_sequence;
+        portENTER_CRITICAL(&s_capture_mux);
+        if (s_capture_worker_session != session) {
+            s_capture_worker_session = session;
+            s_capture_batch_sequence = 0;
+        }
+        batch_sequence = s_capture_batch_sequence++;
+        portEXIT_CRITICAL(&s_capture_mux);
+        bool success = true;
+        TickType_t batch_started = xTaskGetTickCount();
+        uint16_t fragment_capacity = max_payload > CAPTURE_FRAGMENT_HEADER_SIZE ?
+                                     (uint16_t)(max_payload - CAPTURE_FRAGMENT_HEADER_SIZE) : 0;
+        if (fragment_capacity > 498) fragment_capacity = 498;
+        if (!fragment_capacity || batch_len > UINT16_MAX) success = false;
+        for (uint16_t offset = 0; success && offset < batch_len;) {
+            if (xTaskGetTickCount() - batch_started >= pdMS_TO_TICKS(1000)) {
+                success = false;
+                break;
+            }
+            uint16_t fragment_len = (uint16_t)(batch_len - offset);
+            if (fragment_len > fragment_capacity) fragment_len = fragment_capacity;
+            unsigned retries = 0;
+            for (;;) {
+                int rc = capture_notify_fragment(conn_handle, generation, session,
+                    batch_sequence, batch, (uint16_t)batch_len, offset, fragment_len);
+                if (rc == 0) break;
+                if ((rc != BLE_HS_ENOMEM && rc != BLE_HS_EAGAIN) || retries >= 10 ||
+                    xTaskGetTickCount() - batch_started >= pdMS_TO_TICKS(1000)) {
+                    success = false;
+                    break;
+                }
+                retries++;
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+            if (success) {
+                offset = (uint16_t)(offset + fragment_len);
+                vTaskDelay(1);
+            }
+        }
+        capture_account_batch(session, record_count, success);
+        vTaskDelay(pdMS_TO_TICKS(success ? 1 : 10));
+    }
 }
 
 static void send_report_chunk(const ble_event_t *event)
@@ -749,6 +1059,9 @@ static void report_task(void *arg)
             case BLE_EVENT_LINK_DOWN:
                 s_have_netdiag = false;
                 break;
+            case BLE_EVENT_IP_LOST:
+                s_have_netdiag = false;
+                break;
             case BLE_EVENT_GOT_IP:
                 break;
             case BLE_EVENT_NETDIAG:
@@ -790,6 +1103,7 @@ static void on_connect_event(connect_event_t event, void *ctx)
     switch (event) {
         case CONNECT_EVENT_LINK_UP: queued.type = BLE_EVENT_LINK_UP; break;
         case CONNECT_EVENT_LINK_DOWN: queued.type = BLE_EVENT_LINK_DOWN; break;
+        case CONNECT_EVENT_IP_LOST: queued.type = BLE_EVENT_IP_LOST; break;
         case CONNECT_EVENT_GOT_IP: queued.type = BLE_EVENT_GOT_IP; break;
         default: return;
     }
@@ -853,6 +1167,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 uint16_t authentication_owner;
                 portENTER_CRITICAL(&s_ble_state_mux);
                 previous_conn = s_conn_handle;
+                s_connection_generation++;
                 previous_subscribed = s_subscribed;
                 previous_authenticated = s_authenticated;
                 retain_subscription =
@@ -867,6 +1182,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 subscription_owner = s_subscription_conn_handle;
                 authentication_owner = s_authenticated_conn_handle;
                 portEXIT_CRITICAL(&s_ble_state_mux);
+                update_capture_transport(event->connect.conn_handle);
                 ESP_LOGD(TAG, "[EG-REPORT-TRACE] connect event_conn=%u previous_conn=%u "
                          "subscribed_before=%d after=%d subscribed_owner=%u "
                          "authenticated_before=%d after=%d auth_owner=%u",
@@ -898,15 +1214,22 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             cleared_active = s_conn_handle == event->disconnect.conn.conn_handle;
             previous_subscribed = s_subscribed;
             if (cleared_active) {
+                s_connection_generation++;
                 s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
                 s_subscribed = false;
                 s_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+                s_capture_subscribed = false;
+                s_capture_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
                 s_authenticated = false;
                 s_authenticated_conn_handle = BLE_HS_CONN_HANDLE_NONE;
             }
             active_conn_after = s_conn_handle;
             subscribed_after = s_subscribed;
             portEXIT_CRITICAL(&s_ble_state_mux);
+            if (cleared_active) {
+                capture_transport_set_ready(false, 0);
+                capture_stop_session();
+            }
             ESP_LOGD(TAG, "[EG-REPORT-TRACE] reset reason=disconnect event_conn=%u "
                      "cleared_active=%d subscribed_before=%d subscribed_after=%d "
                      "active_conn_after=%u",
@@ -926,6 +1249,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         }
         case BLE_GAP_EVENT_SUBSCRIBE:
         {
+            bool capture_characteristic =
+                event->subscribe.attr_handle == s_capture_stream_value_handle;
             bool report_characteristic = event->subscribe.attr_handle == s_report_value_handle;
             bool subscribed_before;
             bool subscribed_after;
@@ -944,8 +1269,21 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 s_subscribed = event->subscribe.cur_notify;
                 s_subscription_conn_handle = event->subscribe.conn_handle;
             }
+            if (capture_characteristic && subscription_matches) {
+                s_capture_subscribed = event->subscribe.cur_notify;
+                s_capture_subscription_conn_handle = event->subscribe.cur_notify ?
+                    event->subscribe.conn_handle : BLE_HS_CONN_HANDLE_NONE;
+            }
             subscribed_after = s_subscribed;
             portEXIT_CRITICAL(&s_ble_state_mux);
+            if (capture_characteristic && subscription_matches) {
+                if (event->subscribe.cur_notify) {
+                    update_capture_transport(event->subscribe.conn_handle);
+                } else {
+                    capture_transport_set_ready(false, 0);
+                    capture_stop_session();
+                }
+            }
             ESP_LOGD(TAG, "[EG-REPORT-TRACE] subscribe callback_ran=1 event_conn=%u "
                      "active_conn=%u report_uuid=7B9E4D4E-1A6B-4E81-9A6D-454748000002 "
                      "report_value_handle=%u event_value_handle=%u report_characteristic=%d "
@@ -990,9 +1328,14 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                      event->enc_change.status, current_connection,
                      pending_connection, secure);
             if (secure && (current_connection || pending_connection)) {
+                update_capture_transport(event->enc_change.conn_handle);
                 ble_event_t queued = { .type = BLE_EVENT_REFRESH };
                 enqueue_event(&queued);
             } else {
+                if (current_connection) {
+                    capture_transport_set_ready(false, 0);
+                    capture_stop_session();
+                }
                 ESP_LOGW(TAG, "BLE security unavailable: status=%d conn_find=%d "
                          "current_connection=%d encrypted=%d authenticated=%d bonded=%d",
                          event->enc_change.status, find_rc,
@@ -1008,6 +1351,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             }
             return 0;
         }
+        case BLE_GAP_EVENT_MTU:
+            update_capture_transport(event->mtu.conn_handle);
+            return 0;
         case BLE_GAP_EVENT_REPEAT_PAIRING:
             if (delete_peer_bond(event->repeat_pairing.conn_handle)) {
                 return BLE_GAP_REPEAT_PAIRING_RETRY;
@@ -1075,10 +1421,48 @@ static void start_advertising(void)
 static void on_host_reset(int reason)
 {
     ESP_LOGE(TAG, "NimBLE host reset: %d", reason);
+    portENTER_CRITICAL(&s_ble_state_mux);
+    s_connection_generation++;
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_subscribed = false;
+    s_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_authenticated = false;
+    s_authenticated_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_capture_subscribed = false;
+    s_capture_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    portEXIT_CRITICAL(&s_ble_state_mux);
+    capture_transport_set_ready(false, 0);
+    capture_stop_session();
 }
 
 static void on_host_sync(void)
 {
+    uint16_t status_def_handle = 0;
+    uint16_t status_value_handle = 0;
+    uint16_t stream_def_handle = 0;
+    uint16_t stream_value_handle = 0;
+    int status_rc = ble_gatts_find_chr(&s_service_uuid.u, &s_capture_status_uuid.u,
+                                       &status_def_handle, &status_value_handle);
+    int stream_rc = ble_gatts_find_chr(&s_service_uuid.u, &s_capture_stream_uuid.u,
+                                       &stream_def_handle, &stream_value_handle);
+    if (status_rc != 0 || stream_rc != 0 || status_value_handle == 0 ||
+        stream_value_handle == 0 || stream_value_handle != s_capture_stream_value_handle ||
+        status_value_handle != s_capture_status_value_handle) {
+        ESP_LOGE(TAG, "Capture GATT database incomplete: status rc=%d value_handle=%u "
+                 "registered=%u stream rc=%d value_handle=%u registered=%u; not advertising",
+                 status_rc, status_value_handle, s_capture_status_value_handle,
+                 stream_rc, stream_value_handle, s_capture_stream_value_handle);
+        return;
+    }
+
+    ESP_LOGD(TAG, "Capture GATT ready service=7B9E4D4E-1A6B-4E81-9A6D-454748000001 "
+             "status=7B9E4D4E-1A6B-4E81-9A6D-454748000005 value_handle=%u "
+             "stream=7B9E4D4E-1A6B-4E81-9A6D-454748000006 value_handle=%u",
+             status_value_handle, stream_value_handle);
+
+    /* Static GATT definitions can change across firmware upgrades. Ask bonded
+     * clients with a persisted Service Changed subscription to rediscover. */
+    ble_svc_gatt_changed(1, UINT16_MAX);
     start_advertising();
 }
 
@@ -1123,7 +1507,17 @@ esp_err_t ble_gatt_start(void)
     ble_store_config_init();
 
     if (!refresh_report()) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(report_task, "ble_report", 8192, NULL, 5, NULL) != pdPASS) {
+    TaskHandle_t report_task_handle = NULL;
+    if (xTaskCreate(report_task, "ble_report", 8192, NULL, 5,
+                    &report_task_handle) != pdPASS) {
+        vSemaphoreDelete(s_report_mutex);
+        vQueueDelete(s_event_queue);
+        s_report_mutex = NULL;
+        s_event_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(capture_stream_task, "ble_capture", 4096, NULL, 4, NULL) != pdPASS) {
+        vTaskDelete(report_task_handle);
         vSemaphoreDelete(s_report_mutex);
         vQueueDelete(s_event_queue);
         s_report_mutex = NULL;

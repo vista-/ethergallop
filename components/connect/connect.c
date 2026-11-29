@@ -39,6 +39,12 @@ typedef struct {
 static cb_slot_t s_cbs[MAX_CONNECT_CBS];
 static bool s_link_up = false;
 static bool s_have_ip = false;
+static esp_eth_handle_t s_eth_handle;
+static esp_netif_t *s_eth_netif;
+static bool s_eth_enabled;
+static portMUX_TYPE s_operation_mux = portMUX_INITIALIZER_UNLOCKED;
+typedef enum { CONNECT_OP_NONE, CONNECT_OP_LINK_ON, CONNECT_OP_LINK_OFF, CONNECT_OP_DHCP_FLUSH } connect_op_t;
+static connect_op_t s_operation;
 static TaskHandle_t s_ra_task = NULL;
 static bool s_ra_task_started = false;
 static connect_dhcp_detail_t s_dhcp_detail;
@@ -138,7 +144,9 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         // trigger -- otherwise raw_options from a previous connection
         // would still be sitting there when lwip_dhcp_on_extra_option()
         // starts appending the new ones on top.
+        bool changed;
         portENTER_CRITICAL(&s_dhcp_detail_mux);
+        changed = !s_link_up;
         s_link_up = true;
         s_have_ip = false;
         s_dhcp_detail.valid = false;
@@ -157,10 +165,15 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
 #if CONFIG_IDF_TARGET_ESP32P4
         esp_pm_lock_acquire(s_pm_lock);
 #endif
-        dispatch_event(CONNECT_EVENT_LINK_UP);
+        portENTER_CRITICAL(&s_operation_mux);
+        if (s_operation == CONNECT_OP_LINK_ON) s_operation = CONNECT_OP_NONE;
+        portEXIT_CRITICAL(&s_operation_mux);
+        if (changed) dispatch_event(CONNECT_EVENT_LINK_UP);
     } else if (id == ETHERNET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "Link DOWN");
+        bool changed;
         portENTER_CRITICAL(&s_dhcp_detail_mux);
+        changed = s_link_up || s_have_ip || s_dhcp_detail.valid;
         s_link_up = false;
         s_have_ip = false; // addressing is no longer considered valid once the link drops
         memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
@@ -170,7 +183,10 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
 #if CONFIG_IDF_TARGET_ESP32P4
         esp_pm_lock_release(s_pm_lock);
 #endif
-        dispatch_event(CONNECT_EVENT_LINK_DOWN);
+        portENTER_CRITICAL(&s_operation_mux);
+        if (s_operation == CONNECT_OP_LINK_OFF) s_operation = CONNECT_OP_NONE;
+        portEXIT_CRITICAL(&s_operation_mux);
+        if (changed) dispatch_event(CONNECT_EVENT_LINK_DOWN);
     }
 }
 
@@ -264,6 +280,9 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         s_dhcp_detail = detail;
         s_have_ip = true;
         portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        portENTER_CRITICAL(&s_operation_mux);
+        if (s_operation == CONNECT_OP_DHCP_FLUSH) s_operation = CONNECT_OP_NONE;
+        portEXIT_CRITICAL(&s_operation_mux);
         ESP_LOGI(TAG, "DHCPv4 lease: IP=%s GW=%s MASK=%s DNS=%s/%s "
                       "lease=%" PRIu32 "s renew=%" PRIu32 "s rebind=%" PRIu32 "s (%u raw options captured)",
                  detail.ip, detail.gateway, detail.netmask,
@@ -448,6 +467,10 @@ static void ra_task(void *arg)
  * ============================================================ */
 esp_err_t connect_start(esp_eth_handle_t eth_handle)
 {
+    if (!eth_handle) return ESP_ERR_INVALID_ARG;
+    s_eth_handle = eth_handle;
+    s_eth_netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
+    if (!s_eth_netif) return ESP_ERR_INVALID_STATE;
     s_evt = xEventGroupCreate();
     if (!s_evt) return ESP_ERR_NO_MEM;
 
@@ -492,6 +515,7 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
         goto fail;
     }
 
+    s_eth_enabled = true;
     return ESP_OK;
 
 fail:
@@ -502,6 +526,93 @@ fail:
     s_pm_lock = NULL;
 #endif
     return err;
+}
+
+static bool operation_begin(connect_op_t operation)
+{
+    bool accepted = false;
+    portENTER_CRITICAL(&s_operation_mux);
+    if (s_operation == CONNECT_OP_NONE) {
+        s_operation = operation;
+        accepted = true;
+    }
+    portEXIT_CRITICAL(&s_operation_mux);
+    return accepted;
+}
+
+static void operation_end(connect_op_t operation)
+{
+    portENTER_CRITICAL(&s_operation_mux);
+    if (s_operation == operation) s_operation = CONNECT_OP_NONE;
+    portEXIT_CRITICAL(&s_operation_mux);
+}
+
+static void publish_address_cleared(void)
+{
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    s_have_ip = false;
+    memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    xEventGroupClearBits(s_evt, BIT_GOT_IP);
+    dispatch_event(CONNECT_EVENT_IP_LOST);
+}
+
+esp_err_t connect_set_link(bool enabled)
+{
+    if (!s_eth_handle || !s_eth_netif) return ESP_ERR_INVALID_STATE;
+    connect_op_t operation = enabled ? CONNECT_OP_LINK_ON : CONNECT_OP_LINK_OFF;
+    if (!operation_begin(operation)) return ESP_ERR_INVALID_STATE;
+    if (enabled == s_eth_enabled) {
+        operation_end(operation);
+        return ESP_OK;
+    }
+
+    esp_err_t err = enabled ? esp_eth_start(s_eth_handle) : esp_eth_stop(s_eth_handle);
+    if (err != ESP_OK) {
+        operation_end(operation);
+        return err;
+    }
+    s_eth_enabled = enabled;
+
+    if (!enabled) {
+        bool changed;
+        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        changed = s_link_up || s_have_ip || s_dhcp_detail.valid;
+        s_link_up = false;
+        s_have_ip = false;
+        memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
+        portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        xEventGroupClearBits(s_evt, BIT_GOT_IP);
+        if (changed) dispatch_event(CONNECT_EVENT_LINK_DOWN);
+        // stop may not generate DISCONNECTED if carrier was already absent.
+    }
+    // Carrier may arrive later or remain absent indefinitely.
+    operation_end(operation);
+    return ESP_OK;
+}
+
+esp_err_t connect_flush_dhcp(void)
+{
+    if (!s_eth_netif) return ESP_ERR_INVALID_STATE;
+    bool link_up;
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    link_up = s_link_up;
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    if (!link_up) return ESP_ERR_INVALID_STATE;
+    if (!operation_begin(CONNECT_OP_DHCP_FLUSH)) return ESP_ERR_INVALID_STATE;
+
+    esp_err_t err = esp_netif_dhcpc_stop(s_eth_netif);
+    if (err != ESP_OK) {
+        operation_end(CONNECT_OP_DHCP_FLUSH);
+        return err;
+    }
+    esp_netif_ip_info_t empty = {0};
+    err = esp_netif_set_ip_info(s_eth_netif, &empty);
+    publish_address_cleared();
+    esp_err_t restart_err = esp_netif_dhcpc_start(s_eth_netif);
+    // DHCP acquisition may never complete if no server responds.
+    operation_end(CONNECT_OP_DHCP_FLUSH);
+    return err != ESP_OK ? err : restart_err;
 }
 
 esp_err_t connect_wait_for_ip(TickType_t timeout)
