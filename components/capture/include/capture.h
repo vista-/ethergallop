@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define CAPTURE_PREFIX_SIZE 256
+#define CAPTURE_PREFIX_SIZE 384
 #define CAPTURE_QUEUE_DEPTH 32
 
 typedef enum {

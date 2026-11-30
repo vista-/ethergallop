@@ -6,6 +6,10 @@
 # merges both files for a given target, this one only needs
 # additions/overrides specific to S3+W5500.
 
+# N16R8 has 16MB QuadSPI flash and 8MB OctalPSRAM; PSRAM is intentionally disabled.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# CONFIG_SPIRAM is not set
+
 # Umbrella flag for SPI-based Ethernet support. UNVERIFIED: this
 # project has never had the esp32s3 target actually set (`idf.py
 # set-target esp32s3`), so unlike every sdkconfig symbol referenced

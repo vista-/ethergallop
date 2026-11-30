@@ -37,6 +37,8 @@
 #define CAPTURE_BATCH_MAX 1024
 #define CAPTURE_COLLECTION_MS 20
 #define CAPTURE_STATUS_SIZE 32
+/* Reserve room for NimBLE call depth and interrupt headroom while streaming. */
+#define CAPTURE_TASK_STACK_SIZE 8192
 
 void ble_store_config_init(void);
 
@@ -801,7 +803,8 @@ static int capture_notify_fragment(uint16_t conn_handle, uint32_t generation,
                                    uint16_t offset, uint16_t payload_len)
 {
     if (!capture_link_still_valid(conn_handle, generation, session)) return BLE_HS_ENOTCONN;
-    uint8_t frame[517];
+    /* Single capture worker owns this scratch buffer; the helper is not reentrant. */
+    static uint8_t frame[517];
     frame[0] = 1;
     frame[1] = (offset == 0 ? 1 : 0) |
                ((uint32_t)offset + payload_len == total_len ? 2 : 0);
@@ -820,10 +823,12 @@ static int capture_notify_fragment(uint16_t conn_handle, uint32_t generation,
 static void capture_stream_task(void *arg)
 {
     (void)arg;
-    capture_record_t pending_record;
+    /* These fixed buffers live in BSS to keep worker stack use predictable. */
+    static capture_record_t pending_record;
+    static capture_record_t record;
+    static uint8_t batch[CAPTURE_BATCH_MAX];
     uint32_t pending_session = 0;
     bool have_pending = false;
-    uint8_t batch[CAPTURE_BATCH_MAX];
     for (;;) {
         uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
         uint16_t mtu = 0;
@@ -865,7 +870,6 @@ static void capture_stream_task(void *arg)
         uint32_t record_count = 0;
         TickType_t collect_started = xTaskGetTickCount();
         for (;;) {
-            capture_record_t record;
             uint32_t record_session;
             if (have_pending) {
                 record = pending_record;
@@ -1516,7 +1520,8 @@ esp_err_t ble_gatt_start(void)
         s_event_queue = NULL;
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(capture_stream_task, "ble_capture", 4096, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreate(capture_stream_task, "ble_capture", CAPTURE_TASK_STACK_SIZE,
+                    NULL, 4, NULL) != pdPASS) {
         vTaskDelete(report_task_handle);
         vSemaphoreDelete(s_report_mutex);
         vQueueDelete(s_event_queue);
