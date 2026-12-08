@@ -48,10 +48,28 @@ static SemaphoreHandle_t s_trigger;
 static bool s_use_sw_clock;
 static bool s_ran; // probe runs once, not on every GOT_IP -- same reasoning as rfc2544's s_ran
 static ptp_probe_report_t s_report;
+static portMUX_TYPE s_report_lock = portMUX_INITIALIZER_UNLOCKED;
+static ptp_probe_update_cb_t s_update;
+static void *s_update_ctx;
 
-const ptp_probe_report_t *ptp_probe_get_report(void)
+esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
 {
-    return &s_report;
+    if (!out) return ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&s_report_lock); *out = s_report; portEXIT_CRITICAL(&s_report_lock);
+    return ESP_OK;
+}
+
+void ptp_probe_register_update_cb(ptp_probe_update_cb_t cb, void *ctx)
+{
+    portENTER_CRITICAL(&s_report_lock); s_update=cb; s_update_ctx=ctx; portEXIT_CRITICAL(&s_report_lock);
+    if (cb) cb(ctx);
+}
+
+static void publish_report(const ptp_probe_report_t *report)
+{
+    ptp_probe_update_cb_t cb; void *ctx;
+    portENTER_CRITICAL(&s_report_lock); s_report=*report; cb=s_update; ctx=s_update_ctx; portEXIT_CRITICAL(&s_report_lock);
+    if (cb) cb(ctx);
 }
 
 static void run_probe(void)
@@ -67,7 +85,7 @@ static void run_probe(void)
         int err = ptp_clock_sw_init(NULL);
         if (err) {
             ESP_LOGE(TAG, "ptp_clock_sw_init failed (%d)", err);
-            s_report = report;
+            publish_report(&report);
             return;
         }
         ESP_LOGI(TAG, "PTP clock backend: software (disciplined esp_timer)");
@@ -78,7 +96,7 @@ static void run_probe(void)
     int pid = ptpd_start(PTP_PROBE_IFNAME);
     if (pid < 0) {
         ESP_LOGE(TAG, "ptpd_start failed (%d) -- is esp_ptp already running on this port?", pid);
-        s_report = report;
+        publish_report(&report);
         return;
     }
     report.daemon_started = true;
@@ -122,7 +140,13 @@ static void run_probe(void)
     ESP_LOGI(TAG, "========================");
 
     ptpd_stop(pid);
-    s_report = report;
+    report.state = report.ptp_detected ? PTP_PROBE_ESTIMATING : PTP_PROBE_LISTENING;
+    if (report.ptp_detected) { memcpy(report.gm_id, report.btc_id, sizeof(report.gm_id)); report.gm_valid = true; }
+    report.master_valid = report.announce_valid = report.observed_best = false;
+    report.delay_valid = report.ptp_detected;
+    report.ptp_time_valid = report.local_ptp_time_ns != 0;
+    strlcpy(report.timestamp_mode, report.hw_clock_backend ? "hardware" : "software", sizeof(report.timestamp_mode));
+    publish_report(&report);
 }
 
 static void ptp_probe_task(void *arg)

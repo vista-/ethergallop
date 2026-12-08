@@ -9,6 +9,7 @@
 #include "lldp.h"
 #include "netdiag.h"
 #include "route_probe.h"
+#include "ptp_probe.h"
 #include "cJSON.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -70,6 +71,7 @@ typedef enum {
     BLE_EVENT_NETDIAG,
     BLE_EVENT_LLDP,
     BLE_EVENT_ROUTE_PROBE,
+    BLE_EVENT_PTP,
     BLE_EVENT_REFRESH,
     BLE_EVENT_CHUNK,
 } ble_event_type_t;
@@ -104,6 +106,10 @@ static char s_previous_data[REPORT_JSON_MAX];
 static size_t s_report_len;
 static uint32_t s_revision;
 static bool s_have_netdiag;
+static portMUX_TYPE s_ptp_callback_mux = portMUX_INITIALIZER_UNLOCKED;
+static TickType_t s_ptp_last_update_tick;
+static ptp_probe_state_t s_ptp_last_state;
+static bool s_ptp_have_state;
 
 static int report_access(uint16_t conn_handle, uint16_t attr_handle,
                          struct ble_gatt_access_ctxt *ctxt, void *arg);
@@ -176,6 +182,88 @@ static bool add_bool(cJSON *object, const char *key, bool value)
 static bool add_string(cJSON *object, const char *key, const char *value)
 {
     return cJSON_AddStringToObject(object, key, value) != NULL;
+}
+
+static bool add_ptp(cJSON *parent, const ptp_probe_report_t *report)
+{
+    static const char *const states[] = {
+        "listening", "masterObserved", "syncSeen", "estimating", "stale", "error"
+    };
+    char local_id[17], master_id[17], gm_id[17];
+    for (size_t i = 0; i < 8; i++) {
+        snprintf(local_id + i * 2, 3, "%02x", report->local_id[i]);
+        snprintf(master_id + i * 2, 3, "%02x", report->master_id[i]);
+        snprintf(gm_id + i * 2, 3, "%02x", report->gm_id[i]);
+    }
+    local_id[16] = master_id[16] = gm_id[16] = '\0';
+    char ptp_time_ns[24];
+    snprintf(ptp_time_ns, sizeof(ptp_time_ns), "%" PRId64, report->local_ptp_time_ns);
+    char timestamp_mode[sizeof(report->timestamp_mode) + 1];
+    memcpy(timestamp_mode, report->timestamp_mode, sizeof(report->timestamp_mode));
+    timestamp_mode[sizeof(report->timestamp_mode)] = '\0';
+
+    cJSON *object = cJSON_CreateObject();
+    if (!object) return false;
+    bool ok = add_string(object, "state", (unsigned)report->state < sizeof(states) / sizeof(states[0]) ?
+                                             states[report->state] : "error") &&
+              add_number(object, "statusCode", report->status_code) &&
+              add_bool(object, "detected", report->ptp_detected) &&
+              add_bool(object, "sampleValid", report->sample_valid) &&
+              add_bool(object, "offsetValid", report->offset_valid) &&
+              add_bool(object, "delayValid", report->delay_valid) &&
+              add_bool(object, "rateValid", report->rate_valid) &&
+              add_bool(object, "ptpTimeValid", report->ptp_time_valid) &&
+              add_string(object, "localId", local_id) &&
+              (report->master_valid ? add_string(object, "masterId", master_id) :
+                                      cJSON_AddNullToObject(object, "masterId") != NULL) &&
+              (report->gm_valid ? add_string(object, "gmId", gm_id) :
+                                  cJSON_AddNullToObject(object, "gmId") != NULL) &&
+              add_bool(object, "masterValid", report->master_valid) &&
+              add_bool(object, "gmValid", report->gm_valid) &&
+              add_bool(object, "observedBest", report->observed_best) &&
+              add_number(object, "masterPortNumber", report->master_port_number) &&
+              add_number(object, "domain", report->domain) &&
+              add_number(object, "transportSpecific", report->transport_specific) &&
+              add_string(object, "profile", report->transport_specific == 0 ? "default" : "unsupported") &&
+              add_number(object, "lastRxAgeMs", report->last_rx_age_ms) &&
+              (report->offset_valid ? add_number(object, "offsetNs", (double)report->offset_ns) :
+                                      cJSON_AddNullToObject(object, "offsetNs") != NULL) &&
+              (report->delay_valid ? add_number(object, "pathDelayNs", (double)report->path_delay_ns) :
+                                     cJSON_AddNullToObject(object, "pathDelayNs") != NULL) &&
+              (report->rate_valid ? add_number(object, "ratePpb", report->rate_ppb) :
+                                    cJSON_AddNullToObject(object, "ratePpb") != NULL) &&
+              (report->ptp_time_valid ? add_string(object, "localPtpTimeNs", ptp_time_ns) :
+                                        cJSON_AddNullToObject(object, "localPtpTimeNs") != NULL) &&
+              add_number(object, "syncCount", report->sync_count) &&
+              add_number(object, "followUpCount", report->follow_up_count) &&
+              add_number(object, "delayReqCount", report->delay_req_count) &&
+              add_number(object, "delayRespCount", report->delay_resp_count) &&
+              add_number(object, "announceCount", report->announce_count) &&
+              add_string(object, "timestampMode", timestamp_mode);
+    ok = ok && add_bool(object, "announceValid", report->announce_valid);
+    if (ok && report->announce_valid) {
+        cJSON *announce = cJSON_CreateObject();
+        if (!announce) ok = false;
+        if (ok) ok = add_number(announce, "priority1", report->priority1) &&
+                     add_number(announce, "priority2", report->priority2) &&
+                     add_number(announce, "clockClass", report->clock_class) &&
+                     add_number(announce, "clockAccuracy", report->clock_accuracy) &&
+                     add_number(announce, "offsetScaledLogVariance", report->offset_scaled_log_variance) &&
+                     add_number(announce, "stepsRemoved", report->steps_removed) &&
+                     add_number(announce, "utcOffset", report->utc_offset) &&
+                     add_bool(announce, "timeTraceable", report->time_traceable) &&
+                     add_bool(announce, "frequencyTraceable", report->frequency_traceable) &&
+                     add_bool(announce, "ptpTimescale", report->ptp_timescale);
+        if (ok && cJSON_AddItemToObject(object, "announce", announce)) announce = NULL;
+        else ok = false;
+        cJSON_Delete(announce);
+    } else if (ok) {
+        ok = cJSON_AddNullToObject(object, "announce") != NULL;
+    }
+    if (ok && cJSON_AddItemToObject(parent, "ptp", object)) object = NULL;
+    else ok = false;
+    cJSON_Delete(object);
+    return ok;
 }
 
 static bool add_ping(cJSON *parent, const char *key, const netdiag_ping_result_t *result)
@@ -399,11 +487,13 @@ static esp_err_t serialize_report(void)
     netdiag_report_t netdiag;
     static route_probe_report_t route_probe;
     lldp_neighbor_t neighbor;
+    ptp_probe_report_t ptp;
     bool link_up;
     bool have_ip;
     connect_copy_report_state(&link_up, &have_ip, &dhcp);
     bool has_report = netdiag_copy_report(&netdiag);
     bool has_route_probe = route_probe_copy_report(&route_probe);
+    bool has_ptp = ptp_probe_get_report(&ptp) == ESP_OK;
     lldp_copy_neighbor(&neighbor);
 
     cJSON *data = cJSON_CreateObject();
@@ -427,6 +517,10 @@ static esp_err_t serialize_report(void)
     if (ok) {
         if (has_route_probe) ok = add_route_probe(data, &route_probe);
         else ok = cJSON_AddNullToObject(data, "routeProbe") != NULL;
+    }
+    if (ok) {
+        if (has_ptp) ok = add_ptp(data, &ptp);
+        else ok = cJSON_AddNullToObject(data, "ptp") != NULL;
     }
     if (!ok || !cJSON_PrintPreallocated(data, s_report_data, sizeof(s_report_data), false)) {
         cJSON_Delete(data);
@@ -1055,7 +1149,9 @@ static void report_task(void *arg)
 {
     ble_event_t event;
     for (;;) {
-        if (xQueueReceive(s_event_queue, &event, portMAX_DELAY) != pdTRUE) continue;
+        if (xQueueReceive(s_event_queue, &event, pdMS_TO_TICKS(3000)) != pdTRUE) {
+            event = (ble_event_t){ .type = BLE_EVENT_REFRESH };
+        }
         switch (event.type) {
             case BLE_EVENT_LINK_UP:
                 s_have_netdiag = false;
@@ -1074,6 +1170,8 @@ static void report_task(void *arg)
             case BLE_EVENT_LLDP:
                 break;
             case BLE_EVENT_ROUTE_PROBE:
+                break;
+            case BLE_EVENT_PTP:
                 break;
             case BLE_EVENT_REFRESH:
                 break;
@@ -1129,6 +1227,26 @@ static void on_lldp_neighbor(void *ctx)
 static void on_route_probe_report(void *ctx)
 {
     ble_event_t event = { .type = BLE_EVENT_ROUTE_PROBE };
+    enqueue_event(&event);
+}
+
+static void on_ptp_report(void *ctx)
+{
+    ptp_probe_report_t report;
+    if (ptp_probe_get_report(&report) != ESP_OK) return;
+    TickType_t now = xTaskGetTickCount();
+    bool enqueue;
+    portENTER_CRITICAL(&s_ptp_callback_mux);
+    bool state_changed = !s_ptp_have_state || report.state != s_ptp_last_state;
+    enqueue = state_changed || (now - s_ptp_last_update_tick) >= pdMS_TO_TICKS(1000);
+    if (enqueue) {
+        s_ptp_last_state = report.state;
+        s_ptp_have_state = true;
+        s_ptp_last_update_tick = now;
+    }
+    portEXIT_CRITICAL(&s_ptp_callback_mux);
+    if (!enqueue) return;
+    ble_event_t event = { .type = BLE_EVENT_PTP };
     enqueue_event(&event);
 }
 
@@ -1534,6 +1652,7 @@ esp_err_t ble_gatt_start(void)
     if (err == ESP_OK) err = netdiag_register_report_cb(on_netdiag_report, NULL);
     if (err == ESP_OK) err = lldp_register_neighbor_cb(on_lldp_neighbor, NULL);
     if (err == ESP_OK) err = route_probe_register_report_cb(on_route_probe_report, NULL);
+    if (err == ESP_OK) ptp_probe_register_update_cb(on_ptp_report, NULL);
     if (err != ESP_OK) return err;
 
     nimble_port_freertos_init(host_task);

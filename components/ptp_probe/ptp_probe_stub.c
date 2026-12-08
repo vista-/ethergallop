@@ -15,12 +15,18 @@ static ptp_probe_report_t s_report = {
     .btc_priority1 = 0,
     .path_delay_ns = 0,
     .local_ptp_time_ns = 0,
+    .state = PTP_PROBE_ERROR,
+    .status_code = ESP_ERR_NOT_SUPPORTED,
 };
 
-const ptp_probe_report_t *ptp_probe_get_report(void)
+esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
 {
-    return &s_report;
+    if (!out) return ESP_ERR_INVALID_ARG;
+    *out=s_report;
+    return ESP_OK;
 }
+
+void ptp_probe_register_update_cb(ptp_probe_update_cb_t cb, void *ctx) { if (cb) cb(ctx); }
 
 
 static void cmd_trigger(void *ctx)

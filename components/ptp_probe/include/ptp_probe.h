@@ -7,62 +7,67 @@
 extern "C" {
 #endif
 
+typedef enum {
+    PTP_PROBE_LISTENING,
+    PTP_PROBE_MASTER_OBSERVED,
+    PTP_PROBE_SYNC_SEEN,
+    PTP_PROBE_ESTIMATING,
+    PTP_PROBE_STALE,
+    PTP_PROBE_ERROR,
+} ptp_probe_state_t;
+
 #pragma pack(push, 1)
 typedef struct {
     uint32_t uptime_s;
-    bool hw_clock_backend; // true = EMAC IEEE 1588 hardware, false = esp_ptp's software-disciplined clock
+    bool hw_clock_backend;
     bool daemon_started;
-    bool ptp_detected;     // status.clock_source_valid was true at least once during the observation window
-    uint8_t btc_id[8];     // best timetransmitter clock's identity -- valid only if ptp_detected
-    uint8_t btc_priority1; // valid only if ptp_detected
-    int64_t path_delay_ns; // valid only if ptp_detected
-    int64_t local_ptp_time_ns; // last ptpd_now() reading taken during the observation window
+    bool ptp_detected;
+    uint8_t btc_id[8];
+    uint8_t btc_priority1;
+    int64_t path_delay_ns;
+    int64_t local_ptp_time_ns;
+    ptp_probe_state_t state;
+    int32_t status_code;
+    bool sample_valid;
+    bool offset_valid;
+    bool delay_valid;
+    bool rate_valid;
+    bool ptp_time_valid;
+    bool master_valid;
+    bool gm_valid;
+    bool announce_valid;
+    bool observed_best;
+    uint8_t local_id[8];
+    uint8_t master_id[8];
+    uint16_t master_port_number;
+    uint8_t gm_id[8];
+    uint8_t domain;
+    uint8_t transport_specific;
+    uint32_t sync_count;
+    uint32_t follow_up_count;
+    uint32_t delay_req_count;
+    uint32_t delay_resp_count;
+    uint32_t announce_count;
+    uint32_t last_rx_age_ms;
+    int64_t offset_ns; // S3: residual from the previous software PTP anchor; valid only when offset_valid
+    int32_t rate_ppb;
+    uint8_t priority1;
+    uint8_t priority2;
+    uint8_t clock_class;
+    uint8_t clock_accuracy;
+    uint16_t offset_scaled_log_variance;
+    uint16_t steps_removed;
+    int16_t utc_offset;
+    bool time_traceable;
+    bool frequency_traceable;
+    bool ptp_timescale;
+    char timestamp_mode[24];
 } ptp_probe_report_t;
 #pragma pack(pop)
 
-const ptp_probe_report_t *ptp_probe_get_report(void);
-
-/**
- * Starts an on-demand PTP presence/debug check: brings up the
- * scrambletools/esp_ptp (https://github.com/scrambletools/esp_ptp)
- * client daemon -- standard IEEE 1588 profile, client role only,
- * this never announces itself as a clock source or answers as a
- * BTC -- on the first GOT_IP after start, watches it for a fixed
- * window, then logs and publishes (via ptp_probe_get_report())
- * whether a PTP BTC (grandmaster, in esp_ptp's terminology "best
- * timetransmitter clock") was found on this port.
- *
- * use_software_clock selects the clock backend: false uses the
- * ESP32-P4 EMAC's IEEE 1588 hardware timestamp engine (the default
- * on that platform); true calls esp_ptp's ptp_clock_sw_init() to
- * force its software-disciplined clock instead. Note:
- * ptp_clock_sw_init() is genuinely part of esp_ptp but isn't in its
- * public header -- see the comment on its declaration in
- * ptp_probe.c for what that means for you.
- *
- * On ESP32-S3+W5500, `false` isn't a real option: the W5500 is a
- * plain SPI Ethernet MAC/PHY with no IEEE 1588 hardware timestamp
- * engine at all, so the software clock is the only backend that
- * exists on that platform. Callers must pass `true` unconditionally
- * on S3 -- this component doesn't enforce that itself (it has no
- * target awareness), so get it wrong at the call site and you'll
- * silently get nonsense timestamps rather than an error.
- *
- * GOT_IP is used as the trigger rather than LINK_UP (unlike lldp/
- * rfc2544 in this project): esp_ptp's default profile
- * (ptp_profile_standard) is UDP/multicast-based and needs an IP
- * address before the daemon can do anything useful. Switch to
- * ptp_profile_gptp via esp_ptp's own ptpd_set_profile() after this
- * starts if you want the L2/no-IP AVB profile instead -- not wired
- * up here since "verify a generic PTP grandmaster is present" is the
- * stated goal, not AVB/gPTP specifically.
- *
- * ponytail: this wraps esp_ptp's public API and adds as little of
- * its own logic as possible, per "well maintained component, don't
- * reimplement it" -- all client/server roles, BTCA, and timestamping
- * live in esp_ptp; this component only decides when to start it and
- * reports back in this project's own conventions.
- */
+typedef void (*ptp_probe_update_cb_t)(void *ctx);
+esp_err_t ptp_probe_get_report(ptp_probe_report_t *out);
+void ptp_probe_register_update_cb(ptp_probe_update_cb_t cb, void *ctx);
 esp_err_t ptp_probe_start(bool use_software_clock);
 
 #ifdef __cplusplus

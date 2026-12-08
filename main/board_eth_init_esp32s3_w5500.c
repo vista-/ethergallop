@@ -30,10 +30,10 @@
 #define W5500_PIN_MISO      12
 #define W5500_PIN_SCLK      13
 #define W5500_PIN_CS        14
-#define W5500_PIN_INT       10 // no free GPIO on this board -- falls back to polling, see W5500_POLL_PERIOD_MS
-#define W5500_PIN_RST       9 // no free GPIO on this board -- relies on the W5500 module's own power-on-reset
+#define W5500_PIN_INT       10
+#define W5500_PIN_RST       9
 #define W5500_SPI_CLOCK_MHZ 33 // W5500 supports faster depending on board layout/revision; start conservative
-#define W5500_POLL_PERIOD_MS 10 // only used because W5500_PIN_INT is -1 above
+#define W5500_POLL_PERIOD_MS 10 // only used if W5500_PIN_INT is -1 above
 
 esp_eth_handle_t board_eth_init(void)
 {
