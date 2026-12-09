@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 #define LLDP_NEIGHBOR_SYSTEM_NAME_MAX 63
+#define LLDP_SYSTEM_NAME_MAX 31
 #define LLDP_NEIGHBOR_SYSTEM_DESC_MAX 127
 #define LLDP_NEIGHBOR_PORT_DESC_MAX 63
 
@@ -26,13 +27,15 @@ typedef void (*lldp_neighbor_cb_t)(void *ctx);
 
 void lldp_copy_neighbor(lldp_neighbor_t *neighbor);
 esp_err_t lldp_register_neighbor_cb(lldp_neighbor_cb_t cb, void *ctx);
+void lldp_set_system_name(const char *name);
 
 /**
  * Starts LLDP handling on the given interface: an RX monitor that
  * stores and logs neighbor System Name / System Description /
  * Port Description / PVID (via L2 TAP), with TTL expiry, and a
  * periodic (30s) TX advertisement
- * identifying this device as System Name "EtherGallop", Port
+ * identifying this device using its configured System Name (default
+ * "EtherGallop"), Port
  * Description "TEST".
  *
  * Call after the interface is up (i.e. after connect_start()) --

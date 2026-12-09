@@ -10,6 +10,11 @@
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # CONFIG_SPIRAM is not set
 
+# Two 2 MiB OTA app slots. Keep NVS at the standard single-app location
+# so BLE name, PIN, and bond data survive a partition-table migration.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_esp32s3.csv"
+
 # Umbrella flag for SPI-based Ethernet support. UNVERIFIED: this
 # project has never had the esp32s3 target actually set (`idf.py
 # set-target esp32s3`), so unlike every sdkconfig symbol referenced

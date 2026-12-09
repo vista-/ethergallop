@@ -11,27 +11,14 @@
 #include "board_eth_init.h"
 #include "capture.h"
 
-// ============================================================
-// CONFIRMED pins for the LCD wiki 2.8" ESP32-S3 Display
-// (ES3C28P/ES3N28P) -- this board has almost no free GPIOs once the
-// display/touch/microSD/audio/RGB LED are accounted for. The 4-pin
-// "Expand pin" connector (GPIO2/3/14/21) is the only room left, and
-// it's exactly enough for the 4 required SPI signals -- nothing left
-// over for INT or RST, so both fall back below. Power (3.3V/GND)
-// isn't on this connector at all; it needs to come from elsewhere on
-// the board (e.g. the external IIC connector's power pins, if
-// confirmed to carry them -- see the chat where these pins came
-// from). SPI3_HOST, not SPI2_HOST: display_ui.c already claims
-// SPI2_HOST for the LCD on this same board, and a single SPI host
-// can't serve two independent pin sets at once.
-// ============================================================
+// GPIO assignments are selected in board_profile.h; the W5500 uses SPI2.
 #define W5500_SPI_HOST      SPI2_HOST
-#define W5500_PIN_MOSI      11
-#define W5500_PIN_MISO      12
-#define W5500_PIN_SCLK      13
-#define W5500_PIN_CS        14
-#define W5500_PIN_INT       10
-#define W5500_PIN_RST       9
+#define W5500_PIN_MOSI      ETHERGALLOP_W5500_MOSI_GPIO
+#define W5500_PIN_MISO      ETHERGALLOP_W5500_MISO_GPIO
+#define W5500_PIN_SCLK      ETHERGALLOP_W5500_SCLK_GPIO
+#define W5500_PIN_CS        ETHERGALLOP_W5500_CS_GPIO
+#define W5500_PIN_INT       ETHERGALLOP_W5500_INT_GPIO
+#define W5500_PIN_RST       ETHERGALLOP_W5500_RESET_GPIO
 #define W5500_SPI_CLOCK_MHZ 33 // W5500 supports faster depending on board layout/revision; start conservative
 #define W5500_POLL_PERIOD_MS 10 // only used if W5500_PIN_INT is -1 above
 
@@ -39,7 +26,7 @@ esp_eth_handle_t board_eth_init(void)
 {
     esp_log_level_set("esp_eth", ESP_LOG_VERBOSE);
     esp_log_level_set("esp_eth.netif.netif_glue", ESP_LOG_VERBOSE);
-    ESP_LOGI("BOARD_ETH", "***** W5500 board_eth_init *****");
+    ESP_LOGI("BOARD_ETH", "***** %s W5500 board_eth_init *****", ETHERGALLOP_BOARD_VERSION);
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 

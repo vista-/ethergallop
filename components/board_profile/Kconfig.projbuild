@@ -1,0 +1,14 @@
+menu "EtherGallop board"
+    depends on IDF_TARGET_ESP32S3
+
+    choice ETHERGALLOP_S3_BOARD
+        prompt "ESP32-S3 board revision"
+        default ETHERGALLOP_S3_BOARD_V067_YB
+
+        config ETHERGALLOP_S3_BOARD_V067_YB
+            bool "EtherGallop v0.67-YB"
+
+        config ETHERGALLOP_S3_BOARD_DEV_WS_S3_ETH
+            bool "dev-WS-S3-ETH"
+    endchoice
+endmenu

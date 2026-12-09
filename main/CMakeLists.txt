@@ -13,9 +13,9 @@ else()
 endif()
 
 idf_component_register(
-    SRCS "board_eth_init_esp32s3_yb.c" "app_main.c" "${board_eth_src}"
+    SRCS "app_main.c" "${board_eth_src}"
     INCLUDE_DIRS "."
-    PRIV_REQUIRES connect lldp netdiag ptp_probe sfp_dom display_ui diag_console esp_eth "${board_eth_requires}" ${ble_requires} ${capture_requires}
+    PRIV_REQUIRES board_profile connect lldp netdiag ptp_probe sfp_dom display_ui diag_console esp_eth "${board_eth_requires}" ${ble_requires} ${capture_requires}
 )
 
 idf_component_get_property(lwip lwip COMPONENT_LIB)

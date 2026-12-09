@@ -21,6 +21,22 @@ static int64_t s_neighbor_expires_us;
 static portMUX_TYPE s_neighbor_mux = portMUX_INITIALIZER_UNLOCKED;
 static lldp_neighbor_cb_t s_neighbor_cb;
 static void *s_neighbor_cb_ctx;
+static char s_system_name[LLDP_SYSTEM_NAME_MAX + 1] = "EtherGallop";
+static TaskHandle_t s_rx_task = NULL;
+static TaskHandle_t s_tx_task = NULL;
+static bool s_tasks_started = false;
+static esp_timer_handle_t s_expiry_timer;
+
+void lldp_set_system_name(const char *name)
+{
+    if (!name) return;
+    portENTER_CRITICAL(&s_neighbor_mux);
+    size_t len = strnlen(name, LLDP_SYSTEM_NAME_MAX);
+    memcpy(s_system_name, name, len);
+    s_system_name[len] = '\0';
+    portEXIT_CRITICAL(&s_neighbor_mux);
+    if (s_tx_task && s_tasks_started) xTaskNotifyGive(s_tx_task);
+}
 
 static void lldp_notify_neighbor_updated(void)
 {
@@ -218,52 +234,51 @@ static void lldp_tx_task(void *arg)
      * is assumed tightly packed at 14 bytes -- verified at compile
      * time below. Buffer is widened well past the minimum on purpose. */
     _Static_assert(sizeof(struct eth_hdr) == 14, "struct eth_hdr is not tightly packed on this build");
-    uint8_t frame[128] = {0};
-    struct eth_hdr *hdr = (struct eth_hdr *)frame;
-    memcpy(hdr->dest.addr, LLDP_MULTICAST_MAC, 6);
-    memcpy(hdr->src.addr, our_mac, 6);
-    hdr->type = htons(LLDP_ETHERTYPE);
-
-    uint8_t *lldpdu = frame + sizeof(struct eth_hdr);
-    int off = 0;
-
-    lldp_chassis_id_mac_t chassis = { .subtype = 4 }; // 4 = MAC address
-    memcpy(chassis.mac, our_mac, 6);
-    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_CHASSIS_ID,
-                           (const uint8_t *)&chassis, sizeof(chassis));
-
-    lldp_port_id_local_t port_id = { .subtype = 7, .id = { '1' } }; // 7 = locally assigned
-    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_ID,
-                           (const uint8_t *)&port_id, sizeof(port_id));
-
-    lldp_ttl_t ttl = { .ttl_seconds = htons(LLDP_TTL_SEC) };
-    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_TTL,
-                           (const uint8_t *)&ttl, sizeof(ttl));
-
-    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_DESC, (const uint8_t *)"TEST", 4);
-    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_SYSTEM_NAME, (const uint8_t *)"EtherGallop", 11);
-    net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_END, NULL, 0);
-
-    int total_len = sizeof(struct eth_hdr) + off;
-    int frame_len = total_len < 60 ? 60 : total_len; // pad to Ethernet minimum
-
     for (;;) {
+        uint8_t frame[128] = {0};
+        struct eth_hdr *hdr = (struct eth_hdr *)frame;
+        memcpy(hdr->dest.addr, LLDP_MULTICAST_MAC, 6);
+        memcpy(hdr->src.addr, our_mac, 6);
+        hdr->type = htons(LLDP_ETHERTYPE);
+
+        uint8_t *lldpdu = frame + sizeof(struct eth_hdr);
+        int off = 0;
+        char system_name[sizeof(s_system_name)];
+        portENTER_CRITICAL(&s_neighbor_mux);
+        memcpy(system_name, s_system_name, sizeof(system_name));
+        portEXIT_CRITICAL(&s_neighbor_mux);
+
+        lldp_chassis_id_mac_t chassis = { .subtype = 4 }; // 4 = MAC address
+        memcpy(chassis.mac, our_mac, 6);
+        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_CHASSIS_ID,
+                               (const uint8_t *)&chassis, sizeof(chassis));
+
+        lldp_port_id_local_t port_id = { .subtype = 7, .id = { '1' } }; // 7 = locally assigned
+        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_ID,
+                               (const uint8_t *)&port_id, sizeof(port_id));
+
+        lldp_ttl_t ttl = { .ttl_seconds = htons(LLDP_TTL_SEC) };
+        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_TTL,
+                               (const uint8_t *)&ttl, sizeof(ttl));
+
+        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_DESC, (const uint8_t *)"TEST", 4);
+        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_SYSTEM_NAME,
+                               (const uint8_t *)system_name, strlen(system_name));
+        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_END, NULL, 0);
+
+        int total_len = sizeof(struct eth_hdr) + off;
+        int frame_len = total_len < 60 ? 60 : total_len; // pad to Ethernet minimum
         int written = write(s_l2tap_fd, frame, frame_len);
         if (written < 0) {
             ESP_LOGW(TAG, "LLDP TX failed: %s", strerror(errno));
         }
-        vTaskDelay(pdMS_TO_TICKS(LLDP_TX_INTERVAL_SEC * 1000));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LLDP_TX_INTERVAL_SEC * 1000));
     }
 }
 
 /* ============================================================
  * Public API
  * ============================================================ */
-static TaskHandle_t s_rx_task = NULL;
-static TaskHandle_t s_tx_task = NULL;
-static bool s_tasks_started = false;
-static esp_timer_handle_t s_expiry_timer;
-
 static void connect_event_handler(connect_event_t event, void *ctx)
 {
     // LLDP is link-layer only -- it doesn't need or wait for IP

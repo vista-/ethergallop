@@ -2,6 +2,8 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include "esp_mac.h"
+#include "board_profile.h"
 #include "ble_gatt.h"
 #include "capture.h"
 #include "connect.h"
@@ -34,6 +36,7 @@
 #define CHUNK_HEADER_SIZE 12
 #define CONTROL_REQUEST_SIZE 6
 #define BLE_SHARED_PASSKEY 123456
+#define DEVICE_NAME_MAX 31
 #define CAPTURE_FRAGMENT_HEADER_SIZE 16
 #define CAPTURE_BATCH_MAX 1024
 #define CAPTURE_COLLECTION_MS 20
@@ -63,6 +66,8 @@ static const ble_uuid128_t s_capture_stream_uuid =
     BLE_UUID128_INIT(0x06, 0x00, 0x00, 0x48, 0x47, 0x45, 0x6d, 0x9a,
                      0x81, 0x4e, 0x6b, 0x1a, 0x4e, 0x4d, 0x9e, 0x7b);
 
+static bool valid_device_name(const char *name, size_t len);
+
 typedef enum {
     BLE_EVENT_LINK_UP,
     BLE_EVENT_LINK_DOWN,
@@ -74,6 +79,7 @@ typedef enum {
     BLE_EVENT_PTP,
     BLE_EVENT_REFRESH,
     BLE_EVENT_CHUNK,
+    BLE_EVENT_REAUTH,
 } ble_event_type_t;
 
 typedef struct {
@@ -110,6 +116,68 @@ static portMUX_TYPE s_ptp_callback_mux = portMUX_INITIALIZER_UNLOCKED;
 static TickType_t s_ptp_last_update_tick;
 static ptp_probe_state_t s_ptp_last_state;
 static bool s_ptp_have_state;
+static char s_device_name[DEVICE_NAME_MAX + 1];
+static uint32_t s_passkey = BLE_SHARED_PASSKEY;
+
+static esp_err_t load_identity(void)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open("ble_identity", NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+    size_t len = sizeof(s_device_name);
+    err = nvs_get_str(nvs, "name", s_device_name, &len);
+    if (err == ESP_ERR_NVS_NOT_FOUND || err == ESP_ERR_NVS_INVALID_LENGTH ||
+        (err == ESP_OK && !valid_device_name(s_device_name, strlen(s_device_name)))) {
+        uint8_t mac[6];
+        err = esp_read_mac(mac, ESP_MAC_ETH);
+        if (err == ESP_OK) {
+            snprintf(s_device_name, sizeof(s_device_name), "EtherGallop-%02x%02x%02x",
+                     mac[3], mac[4], mac[5]);
+            err = nvs_set_str(nvs, "name", s_device_name);
+        }
+    }
+    if (err == ESP_OK) {
+        uint32_t pin = BLE_SHARED_PASSKEY;
+        esp_err_t pin_err = nvs_get_u32(nvs, "pin", &pin);
+        if (pin_err != ESP_OK && pin_err != ESP_ERR_NVS_NOT_FOUND) err = pin_err;
+        else if (pin <= 999999) s_passkey = pin;
+        else err = ESP_ERR_INVALID_STATE;
+    }
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    return err;
+}
+
+static bool valid_device_name(const char *name, size_t len)
+{
+    if (!len || len > DEVICE_NAME_MAX) return false;
+    for (size_t i = 0; i < len;) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == 0x7f) return false;
+        size_t n = c < 0x80 ? 1 : (c >= 0xc2 && c <= 0xdf ? 2 :
+                                   c >= 0xe0 && c <= 0xef ? 3 :
+                                   c >= 0xf0 && c <= 0xf4 ? 4 : 0);
+        if (!n || i + n > len) return false;
+        for (size_t j = 1; j < n; ++j)
+            if (((unsigned char)name[i + j] & 0xc0) != 0x80) return false;
+        if (n == 2 && c == 0xc2 && (unsigned char)name[i + 1] <= 0x9f) return false;
+        if (n == 3 && c == 0xe0 && (unsigned char)name[i + 1] < 0xa0) return false;
+        if (n == 3 && c == 0xed && (unsigned char)name[i + 1] >= 0xa0) return false;
+        if (n == 4 && c == 0xf0 && (unsigned char)name[i + 1] < 0x90) return false;
+        if (n == 4 && c == 0xf4 && (unsigned char)name[i + 1] >= 0x90) return false;
+        i += n;
+    }
+    return true;
+}
+
+static size_t advertised_name_length(const char *name)
+{
+    size_t len = strlen(name);
+    if (len <= 29) return len;
+    len = 29;
+    while (len && ((unsigned char)name[len] & 0xc0) == 0x80) --len;
+    return len;
+}
 
 static int report_access(uint16_t conn_handle, uint16_t attr_handle,
                          struct ble_gatt_access_ctxt *ctxt, void *arg);
@@ -500,7 +568,12 @@ static esp_err_t serialize_report(void)
     cJSON *root = NULL;
     if (!data) return ESP_ERR_NO_MEM;
 
-    bool ok = add_bool(data, "linkUp", link_up) &&
+    char firmware_version[48];
+    snprintf(firmware_version, sizeof(firmware_version), "v0.0.0-%s", ETHERGALLOP_GIT_SHORT_ID);
+    bool ok = add_string(data, "deviceName", s_device_name) &&
+              add_string(data, "boardVersion", ETHERGALLOP_BOARD_VERSION) &&
+              add_string(data, "firmwareVersion", firmware_version) &&
+              add_bool(data, "linkUp", link_up) &&
               add_bool(data, "ipv4Configured", link_up && have_ip);
     if (ok) {
         if (link_up && have_ip && dhcp.valid) ok = add_dhcp(data, &dhcp);
@@ -637,6 +710,140 @@ static int command_access(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
     if (memchr(command, '\0', command_len)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+
+    if (!connection_is_secure(conn_handle, NULL)) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    if (strcmp(command, "get_identity") == 0) {
+        ble_event_t event = { .type = BLE_EVENT_REFRESH };
+        enqueue_event(&event);
+        return 0;
+    }
+    if (strncmp(command, "set_name ", 9) == 0) {
+        const char *name = command + 9;
+        size_t len = command_len - 9;
+        if (!valid_device_name(name, len)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        char replacement[DEVICE_NAME_MAX + 1] = {0};
+        memcpy(replacement, name, len);
+        char old_name[sizeof(s_device_name)];
+        memcpy(old_name, s_device_name, sizeof(old_name));
+        if (ble_svc_gap_device_name_set(replacement) != 0) return BLE_ATT_ERR_UNLIKELY;
+        nvs_handle_t nvs;
+        esp_err_t err = nvs_open("ble_identity", NVS_READWRITE, &nvs);
+        if (err == ESP_OK) {
+            err = nvs_set_str(nvs, "name", replacement);
+            if (err == ESP_OK) err = nvs_commit(nvs);
+            nvs_close(nvs);
+        }
+        if (err != ESP_OK) {
+            ble_svc_gap_device_name_set(old_name);
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+        xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+        memcpy(s_device_name, replacement, sizeof(s_device_name));
+        xSemaphoreGive(s_report_mutex);
+        lldp_set_system_name(replacement);
+        if (!enqueue_event(&(ble_event_t){ .type = BLE_EVENT_REAUTH, .conn_handle = conn_handle })) {
+            ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+    }
+    if (strncmp(command, "set_pin ", 8) == 0) {
+        if (command_len != 14) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        uint32_t pin = 0;
+        for (size_t i = 8; i < 14; ++i) {
+            if (command[i] < '0' || command[i] > '9') return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            pin = pin * 10 + (uint32_t)(command[i] - '0');
+        }
+        uint32_t old_pin = s_passkey;
+        nvs_handle_t nvs;
+        esp_err_t err = nvs_open("ble_identity", NVS_READWRITE, &nvs);
+        if (err == ESP_OK) {
+            err = nvs_set_u32(nvs, "pin", pin);
+            if (err == ESP_OK) err = nvs_commit(nvs);
+            nvs_close(nvs);
+        }
+        if (err != ESP_OK) return BLE_ATT_ERR_UNLIKELY;
+        int clear_rc = ble_store_clear();
+        if (clear_rc != 0) {
+            if (nvs_open("ble_identity", NVS_READWRITE, &nvs) == ESP_OK) {
+                nvs_set_u32(nvs, "pin", old_pin);
+                nvs_commit(nvs);
+                nvs_close(nvs);
+            }
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+        s_passkey = pin;
+        if (!enqueue_event(&(ble_event_t){ .type = BLE_EVENT_REAUTH, .conn_handle = conn_handle })) {
+            ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+    }
+    if (strncmp(command, "set_name_pin ", 13) == 0) {
+        const char *name = command + 13;
+        const char *separator = NULL;
+        for (const char *p = name; p < command + command_len; ++p) {
+            if (*p == ' ') separator = p;
+        }
+        if (!separator || (size_t)(command + command_len - separator) != 7)
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        size_t name_len = (size_t)(separator - name);
+        if (!valid_device_name(name, name_len)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        uint32_t pin = 0;
+        for (size_t i = 1; i <= 6; ++i) {
+            char digit = separator[i];
+            if (digit < '0' || digit > '9') return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            pin = pin * 10 + (uint32_t)(digit - '0');
+        }
+
+        char replacement[DEVICE_NAME_MAX + 1] = {0};
+        memcpy(replacement, name, name_len);
+        char old_name[sizeof(s_device_name)];
+        memcpy(old_name, s_device_name, sizeof(old_name));
+        uint32_t old_pin = s_passkey;
+        nvs_handle_t nvs;
+        esp_err_t err = nvs_open("ble_identity", NVS_READWRITE, &nvs);
+        if (err == ESP_OK) {
+            err = nvs_set_str(nvs, "name", replacement);
+            if (err == ESP_OK) err = nvs_set_u32(nvs, "pin", pin);
+            if (err == ESP_OK) err = nvs_commit(nvs);
+            nvs_close(nvs);
+        }
+        if (err != ESP_OK) {
+            if (nvs_open("ble_identity", NVS_READWRITE, &nvs) == ESP_OK) {
+                esp_err_t rollback = nvs_set_str(nvs, "name", old_name);
+                if (rollback == ESP_OK) rollback = nvs_set_u32(nvs, "pin", old_pin);
+                if (rollback == ESP_OK) rollback = nvs_commit(nvs);
+                nvs_close(nvs);
+                if (rollback != ESP_OK) ESP_LOGE(TAG, "Could not roll back combined identity NVS update");
+            }
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+
+        int gap_rc = ble_svc_gap_device_name_set(replacement);
+        int bond_rc = gap_rc == 0 ? ble_store_clear() : -1;
+        if (gap_rc != 0 || bond_rc != 0) {
+            esp_err_t rollback = nvs_open("ble_identity", NVS_READWRITE, &nvs);
+            if (rollback == ESP_OK) {
+                rollback = nvs_set_str(nvs, "name", old_name);
+                if (rollback == ESP_OK) rollback = nvs_set_u32(nvs, "pin", old_pin);
+                if (rollback == ESP_OK) rollback = nvs_commit(nvs);
+                nvs_close(nvs);
+            }
+            int restore_rc = ble_svc_gap_device_name_set(old_name);
+            if (rollback != ESP_OK || restore_rc != 0) {
+                ESP_LOGE(TAG, "Could not fully roll back combined identity update");
+            }
+            return BLE_ATT_ERR_UNLIKELY;
+        }
+        xSemaphoreTake(s_report_mutex, portMAX_DELAY);
+        memcpy(s_device_name, replacement, sizeof(s_device_name));
+        s_passkey = pin;
+        xSemaphoreGive(s_report_mutex);
+        lldp_set_system_name(replacement);
+        if (!enqueue_event(&(ble_event_t){ .type = BLE_EVENT_REAUTH, .conn_handle = conn_handle })) {
+            ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+    }
 
     esp_err_t err;
     if (strcmp(command, "dhcp_flush") == 0) {
@@ -1178,6 +1385,10 @@ static void report_task(void *arg)
             case BLE_EVENT_CHUNK:
                 send_report_chunk(&event);
                 continue;
+            case BLE_EVENT_REAUTH:
+                vTaskDelay(pdMS_TO_TICKS(250));
+                ble_gap_terminate(event.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                continue;
         }
         xSemaphoreTake(s_report_mutex, portMAX_DELAY);
         uint32_t previous_revision = s_revision;
@@ -1488,7 +1699,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 return BLE_HS_EAPP;
             }
             io.action = BLE_SM_IOACT_DISP;
-            io.passkey = BLE_SHARED_PASSKEY;
+            io.passkey = s_passkey;
             int rc = ble_sm_inject_io(event->passkey.conn_handle, &io);
             if (rc != 0) ESP_LOGE(TAG, "Could not set BLE passkey: %d", rc);
             return rc;
@@ -1500,6 +1711,13 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
 static void advertise(void)
 {
+    size_t advertised_len = advertised_name_length(s_device_name);
+    if (!valid_device_name(s_device_name, strlen(s_device_name)) ||
+        (advertised_len < strlen(s_device_name) &&
+         !valid_device_name(s_device_name, advertised_len))) {
+        ESP_LOGE(TAG, "Refusing to advertise invalid device name");
+        return;
+    }
     uint8_t addr_type;
     int rc = ble_hs_id_infer_auto(0, &addr_type);
     if (rc != 0) {
@@ -1509,6 +1727,8 @@ static void advertise(void)
 
     struct ble_hs_adv_fields fields = {0};
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.appearance = 0x0500;
+    fields.appearance_is_present = 1;
     fields.uuids128 = (ble_uuid128_t *)&s_service_uuid;
     fields.num_uuids128 = 1;
     fields.uuids128_is_complete = 1;
@@ -1519,9 +1739,9 @@ static void advertise(void)
     }
 
     struct ble_hs_adv_fields response = {0};
-    response.name = (const uint8_t *)"EtherGallop";
-    response.name_len = strlen("EtherGallop");
-    response.name_is_complete = 1;
+    response.name = (const uint8_t *)s_device_name;
+    response.name_len = advertised_len;
+    response.name_is_complete = response.name_len == strlen(s_device_name);
     rc = ble_gap_adv_rsp_set_fields(&response);
     if (rc != 0) {
         ESP_LOGE(TAG, "Could not set BLE scan response: %d", rc);
@@ -1612,7 +1832,12 @@ esp_err_t ble_gatt_start(void)
     }
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    int rc = ble_svc_gap_device_name_set("EtherGallop");
+    int appearance_rc = ble_svc_gap_device_appearance_set(0x0500);
+    if (appearance_rc != 0) return ESP_FAIL;
+    err = load_identity();
+    if (err != ESP_OK) return err;
+    lldp_set_system_name(s_device_name);
+    int rc = ble_svc_gap_device_name_set(s_device_name);
     if (rc == 0) rc = ble_gatts_count_cfg(s_services);
     if (rc == 0) rc = ble_gatts_add_svcs(s_services);
     if (rc != 0) return ESP_FAIL;

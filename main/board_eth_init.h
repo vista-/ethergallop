@@ -1,5 +1,6 @@
 #pragma once
 #include "esp_eth.h"
+#include "board_profile.h"
 
 #ifdef __cplusplus
 extern "C" {

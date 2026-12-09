@@ -17,9 +17,11 @@ void app_main(void)
 
     ESP_ERROR_CHECK(connect_start(eth_handle));
 
+#if !CONFIG_IDF_TARGET_ESP32S3
     // LLDP is link-layer only -- it starts right away rather than
     // waiting for an IP lease.
     ESP_ERROR_CHECK(lldp_start(eth_handle));
+#endif
 
     // On-demand PTP presence check -- waits for GOT_IP itself (see
     // ptp_probe.h). W5500 has no IEEE 1588 hardware timestamp engine,
@@ -36,7 +38,9 @@ void app_main(void)
     ESP_ERROR_CHECK(route_probe_start());
 
 #if CONFIG_IDF_TARGET_ESP32S3
+    // Load identity after its report sources are ready and before LLDP's first frame.
     ESP_ERROR_CHECK(ble_gatt_start());
+    ESP_ERROR_CHECK(lldp_start(eth_handle));
 #endif
 
     // On-demand SFP DOM/DDM query -- no auto-trigger (see sfp_dom.h),
