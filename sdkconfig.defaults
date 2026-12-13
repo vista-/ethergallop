@@ -1,9 +1,6 @@
 # Required for LLDP raw-frame RX/TX
 CONFIG_ESP_NETIF_L2_TAP=y
 
-# Required by display_ui's instrument-style text.
-CONFIG_LV_FONT_UNSCII_16=y
-
 # Enable SLAAC, stateless DHCPv6 and RA-advertised recursive DNS servers.
 CONFIG_LWIP_IPV6=y
 CONFIG_LWIP_IPV6_AUTOCONFIG=y

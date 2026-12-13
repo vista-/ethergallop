@@ -5,7 +5,6 @@
 #include "netdiag.h"
 #include "route_probe.h"
 #include "sfp_dom.h"
-#include "display_ui.h"
 #include "diag_console.h"
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "ble_gatt.h"
@@ -49,11 +48,6 @@ void app_main(void)
     // actual SFP cage wiring.
 
     //ESP_ERROR_CHECK(sfp_dom_start(SFP_DOM_I2C_SDA_GPIO_PLACEHOLDER, SFP_DOM_I2C_SCL_GPIO_PLACEHOLDER));
-
-    // Optional touchscreen UI -- only call this on boards that
-    // actually have the ILI9341/FT6336G display fitted; pins are
-    // placeholders, see display_ui.h.
-    //ESP_ERROR_CHECK(display_ui_start());
 
     // UART console: "list" shows registered on-demand diagnostics
     // and capture controls; "run <name>" fires one manually. BLE
