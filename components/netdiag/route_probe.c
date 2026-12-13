@@ -24,6 +24,10 @@
 #define ICMP_ECHO_REPLY 0
 #define ICMP_DEST_UNREACHABLE 3
 #define ICMP_TIME_EXCEEDED 11
+#define ICMP6_ECHO_REQUEST 128
+#define ICMP6_ECHO_REPLY 129
+#define ICMP6_DEST_UNREACHABLE 1
+#define ICMP6_TIME_EXCEEDED 3
 
 static const char *TAG = "route_probe";
 
@@ -41,8 +45,14 @@ typedef struct {
 } pending_probe_t;
 
 typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t len;
+    int family;
+} probe_target_t;
+
+typedef struct {
     route_probe_status_t status;
-    char responder[16];
+    char responder[ROUTE_PROBE_ADDRESS_MAX];
     float rtt_ms;
     uint16_t id;
     uint16_t sequence;
@@ -117,12 +127,11 @@ static void complete_report(route_probe_report_t *report)
     if (cb) cb(ctx);
 }
 
-static bool resolve_target(const char *host, struct sockaddr_in *target, int *error_code)
+static bool resolve_target(const char *host, probe_target_t *target, int *error_code)
 {
     struct addrinfo hints = {
-        .ai_family = AF_INET,
+        .ai_family = AF_UNSPEC,
         .ai_socktype = SOCK_RAW,
-        .ai_protocol = IPPROTO_ICMP,
     };
     struct addrinfo *result = NULL;
     int err = getaddrinfo(host, NULL, &hints, &result);
@@ -130,19 +139,28 @@ static bool resolve_target(const char *host, struct sockaddr_in *target, int *er
         *error_code = err;
         return false;
     }
-    if (!result || result->ai_addrlen < sizeof(*target)) {
+    struct addrinfo *chosen = result;
+    /* Preserve historical IPv4 preference when both records are available. */
+    for (struct addrinfo *it = result; it; it = it->ai_next) {
+        if (it->ai_family == AF_INET) { chosen = it; break; }
+    }
+    if (!chosen || (chosen->ai_family != AF_INET && chosen->ai_family != AF_INET6) ||
+        chosen->ai_addrlen > sizeof(target->addr)) {
         if (result) freeaddrinfo(result);
         *error_code = EAI_FAIL;
         return false;
     }
-    memcpy(target, result->ai_addr, sizeof(*target));
+    memset(target, 0, sizeof(*target));
+    memcpy(&target->addr, chosen->ai_addr, chosen->ai_addrlen);
+    target->len = chosen->ai_addrlen;
+    target->family = chosen->ai_family;
     freeaddrinfo(result);
     return true;
 }
 
-static int open_probe_socket(int *error_code)
+static int open_probe_socket(int family, int *error_code)
 {
-    int sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    int sock = socket(family, SOCK_RAW, family == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6);
     if (sock < 0) {
         *error_code = errno;
         return -1;
@@ -150,18 +168,20 @@ static int open_probe_socket(int *error_code)
     return sock;
 }
 
-static int send_probe(int sock, const struct sockaddr_in *target, uint8_t ttl,
+static int send_probe(int sock, const probe_target_t *target, uint8_t ttl,
                       uint16_t id, uint16_t sequence, int64_t *sent_at_us)
 {
     uint8_t packet[ICMP_HEADER_SIZE] = {0};
-    packet[0] = ICMP_ECHO_REQUEST;
+    packet[0] = target->family == AF_INET ? ICMP_ECHO_REQUEST : ICMP6_ECHO_REQUEST;
     write_u16_be(packet + 4, id);
     write_u16_be(packet + 6, sequence);
-    write_u16_be(packet + 2, icmp_checksum(packet, sizeof(packet)));
+    if (target->family == AF_INET) write_u16_be(packet + 2, icmp_checksum(packet, sizeof(packet)));
     int ttl_opt = ttl;
-    if (setsockopt(sock, IPPROTO_IP, IP_TTL, &ttl_opt, sizeof(ttl_opt)) != 0) {  ESP_LOGE(TAG, "setsockopt TTL=%d: errno %d", ttl, errno); return errno ; }
+    int level = target->family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+    int option = target->family == AF_INET ? IP_TTL : IPV6_UNICAST_HOPS;
+    if (setsockopt(sock, level, option, &ttl_opt, sizeof(ttl_opt)) != 0) return errno;
     ssize_t sent = sendto(sock, packet, sizeof(packet), 0,
-                          (const struct sockaddr *)target, sizeof(*target));
+                          (const struct sockaddr *)&target->addr, target->len);
     *sent_at_us = esp_timer_get_time();
     if (sent < 0) { ESP_LOGE(TAG, "sendto: errno %d", errno); return errno; };
     if (sent != sizeof(packet)) return EIO;
@@ -169,8 +189,53 @@ static int send_probe(int sock, const struct sockaddr_in *target, uint8_t ttl,
 }
 
 static bool decode_response(const uint8_t *packet, size_t packet_len,
-                            const struct sockaddr_in *from, received_probe_t *response)
+                            const struct sockaddr_storage *from, int family,
+                            received_probe_t *response)
 {
+    if (family == AF_INET6) {
+        const uint8_t *icmp = packet;
+        size_t icmp_len = packet_len;
+        /* Some lwIP configurations include the outer IPv6 header, others expose ICMPv6 only. */
+        if (packet_len >= 40 && (packet[0] >> 4) == 6) {
+            size_t off = 40;
+            uint8_t next = packet[6];
+            while (next == 0 || next == 43 || next == 60 || next == 44) {
+                if (off + 8 > packet_len) return false;
+                uint8_t following = packet[off];
+                size_t ext_len = next == 44 ? 8 : ((size_t)packet[off + 1] + 1) * 8;
+                if (ext_len > packet_len - off) return false;
+                next = following; off += ext_len;
+            }
+            if (next != IPPROTO_ICMPV6) return false;
+            icmp = packet + off; icmp_len = packet_len - off;
+        }
+        if (icmp_len < ICMP_HEADER_SIZE) return false;
+        uint8_t type = icmp[0];
+        if (type == ICMP6_ECHO_REPLY) {
+            response->id = read_u16_be(icmp + 4); response->sequence = read_u16_be(icmp + 6);
+            response->status = ROUTE_PROBE_ECHO_REPLY;
+        } else if (type == ICMP6_TIME_EXCEEDED || type == ICMP6_DEST_UNREACHABLE) {
+            const uint8_t *quoted = icmp + ICMP_HEADER_SIZE;
+            size_t quoted_len = icmp_len - ICMP_HEADER_SIZE;
+            if (quoted_len < 40 || (quoted[0] >> 4) != 6) return false;
+            uint8_t next = quoted[6]; size_t off = 40;
+            while (next == 0 || next == 43 || next == 60 || next == 44) {
+                if (off + 8 > quoted_len) return false;
+                uint8_t following = quoted[off];
+                size_t ext_len = next == 44 ? 8 : ((size_t)quoted[off + 1] + 1) * 8;
+                if (ext_len > quoted_len - off) return false;
+                next = following; off += ext_len;
+            }
+            if (next != IPPROTO_ICMPV6 || quoted_len - off < ICMP_HEADER_SIZE ||
+                quoted[off] != ICMP6_ECHO_REQUEST) return false;
+            response->id = read_u16_be(quoted + off + 4); response->sequence = read_u16_be(quoted + off + 6);
+            response->status = type == ICMP6_TIME_EXCEEDED && icmp[1] == 0 ? ROUTE_PROBE_TTL_EXCEEDED :
+                               type == ICMP6_DEST_UNREACHABLE ? ROUTE_PROBE_DEST_UNREACHABLE : ROUTE_PROBE_ICMP_ERROR;
+        } else return false;
+        if (!inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)from)->sin6_addr,
+                       response->responder, sizeof(response->responder))) response->responder[0] = '\0';
+        return true;
+    }
     if (packet_len < IPV4_MIN_HEADER_SIZE + ICMP_HEADER_SIZE) return false;
     if ((packet[0] >> 4) != 4 || packet[9] != IPPROTO_ICMP) return false;
 
@@ -204,7 +269,7 @@ static bool decode_response(const uint8_t *packet, size_t packet_len,
         return false;
     }
 
-    if (!inet_ntop(AF_INET, &from->sin_addr, response->responder,
+    if (!inet_ntop(AF_INET, &((const struct sockaddr_in *)from)->sin_addr, response->responder,
                    sizeof(response->responder))) {
         response->responder[0] = '\0';
     }
@@ -212,7 +277,7 @@ static bool decode_response(const uint8_t *packet, size_t packet_len,
 }
 
 static int receive_matching(int sock, pending_probe_t *probes, size_t probe_count,
-                            int64_t deadline_us, bool stop_on_request,
+                            int64_t deadline_us, bool stop_on_request, int family,
                             received_probe_t *response, int *error_code)
 {
     uint8_t packet[128];
@@ -238,7 +303,7 @@ static int receive_matching(int sock, pending_probe_t *probes, size_t probe_coun
         }
         if (ready == 0) continue;
 
-        struct sockaddr_in from = {0};
+        struct sockaddr_storage from = {0};
         socklen_t from_len = sizeof(from);
         ssize_t received = recvfrom(sock, packet, sizeof(packet), 0,
                                    (struct sockaddr *)&from, &from_len);
@@ -248,7 +313,7 @@ static int receive_matching(int sock, pending_probe_t *probes, size_t probe_coun
             return -1;
         }
         received_probe_t decoded = {0};
-        if (!decode_response(packet, received, &from, &decoded)) continue;
+        if (!decode_response(packet, received, &from, family, &decoded)) continue;
         for (size_t i = 0; i < probe_count; i++) {
             if (probes[i].pending && probes[i].id == decoded.id &&
                 probes[i].sequence == decoded.sequence) {
@@ -272,7 +337,7 @@ static void store_response(route_probe_hop_t *hop, const received_probe_t *respo
 
 static void run_ping(const route_probe_request_t *request, route_probe_report_t *report)
 {
-    struct sockaddr_in target = {0};
+    probe_target_t target = {0};
     int error_code = 0;
     report->hop_count = 1;
     report->hops[0].ttl = request->ttl;
@@ -284,7 +349,8 @@ static void run_ping(const route_probe_request_t *request, route_probe_report_t 
         return;
     }
 
-    int sock = open_probe_socket(&error_code);
+    report->family = target.family;
+    int sock = open_probe_socket(target.family, &error_code);
     if (sock < 0) {
         report->error_code = error_code;
         report->hops[0].status = ROUTE_PROBE_SEND_ERROR;
@@ -308,7 +374,7 @@ static void run_ping(const route_probe_request_t *request, route_probe_report_t 
         received_probe_t response;
         int result = receive_matching(sock, &pending, 1,
                                       pending.sent_at_us + ROUTE_PROBE_TIMEOUT_MS * 1000LL,
-                                      false, &response, &error_code);
+                                      false, target.family, &response, &error_code);
         if (result == 1) {
             store_response(&report->hops[0], &response);
         } else if (result < 0) {
@@ -324,13 +390,14 @@ static void run_ping(const route_probe_request_t *request, route_probe_report_t 
 static void run_traceroute(const route_probe_request_t *request,
                            route_probe_report_t *report)
 {
-    struct sockaddr_in target = {0};
+    probe_target_t target = {0};
     int error_code = 0;
     if (!resolve_target(request->host, &target, &error_code)) {
         report->error_code = error_code;
         return;
     }
-    int sock = open_probe_socket(&error_code);
+    report->family = target.family;
+    int sock = open_probe_socket(target.family, &error_code);
     if (sock < 0) {
         report->error_code = error_code;
         return;
@@ -356,7 +423,7 @@ static void run_traceroute(const route_probe_request_t *request,
         received_probe_t response;
         int result = receive_matching(sock, &pending, 1,
                                       pending.sent_at_us + ROUTE_PROBE_TIMEOUT_MS * 1000LL,
-                                      true, &response, &error_code);
+                                      true, target.family, &response, &error_code);
         if (result == 1) {
             store_response(hop, &response);
             if (response.status == ROUTE_PROBE_ECHO_REPLY ||
@@ -386,13 +453,13 @@ static uint16_t terminal_ttl(const route_probe_report_t *report)
 
 /* Wait until deadline, stamping replies as they arrive. Returns false on stop/error. */
 static bool wait_collect(int sock, pending_probe_t *pending, size_t count,
-                         int64_t deadline_us, route_probe_report_t *report)
+                         int64_t deadline_us, int family, route_probe_report_t *report)
 {
     for (;;) {
         received_probe_t response;
         int error_code = 0;
         int index = receive_matching(sock, pending, count, deadline_us,
-                                     true, &response, &error_code);
+                                     true, family, &response, &error_code);
         if (index > 0) {
             store_response(&report->hops[index - 1], &response);
         } else if (index == 0) {
@@ -404,7 +471,7 @@ static bool wait_collect(int sock, pending_probe_t *pending, size_t count,
     }
 }
 
-static bool run_mtr_round(int sock, const struct sockaddr_in *target,
+static bool run_mtr_round(int sock, const probe_target_t *target,
                           uint16_t id, uint16_t *sequence, uint16_t max_ttl,
                           route_probe_report_t *report)
 {
@@ -430,11 +497,11 @@ static bool run_mtr_round(int sock, const struct sockaddr_in *target,
         }
         int64_t slot_end = (error_code ? esp_timer_get_time()
                                        : pending[ttl - 1].sent_at_us) + slot_us;
-        if (!wait_collect(sock, pending, ttl, slot_end, report)) return false;
+        if (!wait_collect(sock, pending, ttl, slot_end, target->family, report)) return false;
     }
 
     if (!wait_collect(sock, pending, max_ttl,
-                     esp_timer_get_time() + ROUTE_PROBE_TIMEOUT_MS * 1000LL, report)) {
+                     esp_timer_get_time() + ROUTE_PROBE_TIMEOUT_MS * 1000LL, target->family, report)) {
         return false;
     }
     for (uint16_t i = 0; i < max_ttl; i++) {
@@ -446,13 +513,14 @@ static bool run_mtr_round(int sock, const struct sockaddr_in *target,
 static void run_mtr(const route_probe_request_t *request,
                     route_probe_report_t *report)
 {
-    struct sockaddr_in target = {0};
+    probe_target_t target = {0};
     int error_code = 0;
     if (!resolve_target(request->host, &target, &error_code)) {
         report->error_code = error_code;
         return;
     }
-    int sock = open_probe_socket(&error_code);
+    report->family = target.family;
+    int sock = open_probe_socket(target.family, &error_code);
     if (sock < 0) {
         report->error_code = error_code;
         return;

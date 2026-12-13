@@ -1,8 +1,16 @@
 # Required for LLDP raw-frame RX/TX
 CONFIG_ESP_NETIF_L2_TAP=y
 
-# Required for RA detection / DHCPv6 -- confirm still default-on for your IDF version
+# Required by display_ui's instrument-style text.
+CONFIG_LV_FONT_UNSCII_16=y
+
+# Enable SLAAC, stateless DHCPv6 and RA-advertised recursive DNS servers.
 CONFIG_LWIP_IPV6=y
+CONFIG_LWIP_IPV6_AUTOCONFIG=y
+CONFIG_LWIP_IPV6_DHCP6=y
+CONFIG_LWIP_IPV6_RDNSS_MAX_DNS_SERVERS=2
+# Keep oversized IPv6 probes unfragmented so packet-too-big/PMTU checks are meaningful.
+CONFIG_LWIP_IP6_FRAG=n
 
 # Automatic light sleep -- connect.c holds an ESP_PM_NO_LIGHT_SLEEP lock
 # while link is up and releases it on link down, so idle time is only

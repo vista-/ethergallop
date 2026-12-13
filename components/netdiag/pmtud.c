@@ -3,9 +3,15 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netdb.h>
+#include <unistd.h>
+#include <sys/time.h>
 
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_netif_net_stack.h"
 #include "freertos/FreeRTOS.h"
@@ -434,5 +440,124 @@ done:
     } else if (result.ran) {
         ESP_LOGW(TAG, "PMTUD to %s failed: errno=%d", PMTUD_TARGET_HOST, result.error);
     }
+    if (out) *out = result;
+}
+
+/* IPv6 routers never fragment packets. Success requires a correlated Echo Reply;
+ * a smaller bound requires a correlated Packet Too Big quoting this probe.
+ * Silence is inconclusive and always fails closed. */
+static uint16_t read_u16_be(const uint8_t *b)
+{
+    return (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
+}
+
+static bool icmp6_for_probe(const uint8_t *packet, size_t length, uint16_t id,
+                            uint16_t seq, const struct in6_addr *target,
+                            const struct sockaddr_in6 *from,
+                            bool *too_big, uint16_t *mtu)
+{
+    size_t off = 0;
+    uint8_t next = IPPROTO_ICMPV6;
+    if (length >= 40 && (packet[0] >> 4) == 6) {
+        next = packet[6]; off = 40;
+        while (next == 0 || next == 43 || next == 60 || next == 44) {
+            if (off + 8 > length) return false;
+            size_t ext_len = next == 44 ? 8 : ((size_t)packet[off + 1] + 1) * 8;
+            if (ext_len > length - off) return false;
+            next = packet[off]; off += ext_len;
+        }
+    }
+    if (next != IPPROTO_ICMPV6 || off + 8 > length) return false;
+    const uint8_t *icmp = packet + off;
+    if (icmp[0] == 129 && read_u16_be(icmp + 4) == id && read_u16_be(icmp + 6) == seq &&
+        memcmp(&from->sin6_addr, target, sizeof(*target)) == 0 && off + 12 <= length) {
+        uint32_t marker; memcpy(&marker, icmp + 8, sizeof(marker));
+        if (ntohl(marker) != UINT32_C(0x56364d54)) return false;
+        *too_big = false; return true;
+    }
+    if (icmp[0] != 2 || off + 8 + 40 + 8 > length) return false;
+    uint32_t advertised; memcpy(&advertised, icmp + 4, sizeof(advertised));
+    advertised = ntohl(advertised);
+    const uint8_t *quoted = icmp + 8;
+    size_t qlen = length - off - 8;
+    if ((quoted[0] >> 4) != 6 || memcmp(quoted + 24, target, sizeof(*target)) != 0) return false;
+    uint8_t qnext = quoted[6]; size_t qoff = 40;
+    while (qnext == 0 || qnext == 43 || qnext == 60 || qnext == 44) {
+        if (qoff + 8 > qlen) return false;
+        size_t ext_len = qnext == 44 ? 8 : ((size_t)quoted[qoff + 1] + 1) * 8;
+        if (ext_len > qlen - qoff) return false;
+        qnext = quoted[qoff]; qoff += ext_len;
+    }
+    if (qnext != IPPROTO_ICMPV6 || qoff + 8 > qlen || quoted[qoff] != 128 ||
+        read_u16_be(quoted + qoff + 4) != id || read_u16_be(quoted + qoff + 6) != seq || advertised > UINT16_MAX)
+        return false;
+    *too_big = true; *mtu = (uint16_t)advertised; return true;
+}
+
+void pmtud_discover_ipv6(netdiag_pmtud_result_t *out)
+{
+    netdiag_pmtud_result_t result = { .ran = true };
+    int sock = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (sock < 0) { result.error = errno; goto done6; }
+    struct sockaddr_in6 target = { .sin6_family = AF_INET6 };
+    if (inet_pton(AF_INET6, "2606:4700:4700::1111", &target.sin6_addr) != 1) {
+        result.error = EINVAL; close(sock); goto done6;
+    }
+    /* CONFIG_LWIP_IP6_FRAG is disabled for this firmware, so lwIP cannot
+     * turn an oversized probe into multiple fragments locally. */
+    uint16_t low = 1280, high = 1500;
+    uint16_t id = (uint16_t)esp_random(), seq = (uint16_t)esp_random();
+    bool have_upper = false;
+    for (unsigned probe = 0; probe < 12; ++probe) {
+        uint16_t candidate;
+        if (probe == 0) candidate = low;
+        else if (probe == 1) candidate = high;
+        else {
+            if (!have_upper || high <= low + 1) { result.ok = have_upper; result.pmtu = low; break; }
+            candidate = (uint16_t)(low + (high - low) / 2);
+        }
+        size_t payload = candidate - 48;
+        uint8_t packet[1500 - 40] = {0};
+        packet[0] = 128;
+        packet[4] = (uint8_t)(id >> 8); packet[5] = (uint8_t)id;
+        packet[6] = (uint8_t)(seq >> 8); packet[7] = (uint8_t)seq;
+        uint32_t marker = htonl(UINT32_C(0x56364d54)); memcpy(packet + 8, &marker, sizeof(marker));
+        if (sendto(sock, packet, payload + 8, 0, (struct sockaddr *)&target, sizeof(target)) != (ssize_t)(payload + 8)) {
+            result.error = errno ? errno : EIO; break;
+        }
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(sock, &rfds);
+        struct timeval tv = { .tv_sec = 1 };
+        bool matched = false, too_big = false; uint16_t advertised_mtu = 0;
+        int64_t deadline = esp_timer_get_time() + 1000000;
+        while (esp_timer_get_time() < deadline) {
+            int64_t remaining = deadline - esp_timer_get_time();
+            tv.tv_sec = (time_t)(remaining / 1000000); tv.tv_usec = (suseconds_t)(remaining % 1000000);
+            FD_ZERO(&rfds); FD_SET(sock, &rfds);
+            int ready = select(sock + 1, &rfds, NULL, NULL, &tv);
+            if (ready <= 0) break;
+            uint8_t response[1600]; struct sockaddr_in6 from = {0}; socklen_t from_len = sizeof(from);
+            ssize_t n = recvfrom(sock, response, sizeof(response), 0, (struct sockaddr *)&from, &from_len);
+            if (n > 0 && from_len >= sizeof(from) &&
+                icmp6_for_probe(response, (size_t)n, id, seq, &target.sin6_addr, &from, &too_big, &advertised_mtu)) {
+                matched = true; break;
+            }
+        }
+        if (!matched) { result.error = ETIMEDOUT; break; }
+        if (!too_big) {
+            low = candidate;
+            if (probe == 1) { result.ok = true; result.pmtu = low; break; }
+        } else {
+            if (advertised_mtu < 1280 || advertised_mtu > candidate) { result.error = EPROTO; break; }
+            uint16_t hinted_upper = advertised_mtu < candidate ? (uint16_t)(advertised_mtu + 1U) : candidate;
+            high = hinted_upper < high ? hinted_upper : high;
+            have_upper = true;
+        }
+        ++seq;
+        if (have_upper && high <= low + 1) { result.ok = true; result.pmtu = low; break; }
+        if (probe == 0 && too_big) { result.error = EHOSTUNREACH; break; }
+    }
+    if (!result.ok && result.error == 0) result.error = ETIMEDOUT;
+    close(sock);
+done6:
     if (out) *out = result;
 }

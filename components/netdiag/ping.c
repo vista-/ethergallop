@@ -1,8 +1,11 @@
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <netdb.h>
 #include "esp_log.h"
 #include "lwip/inet.h"
+#include "lwip/ip6_addr.h"
 #include "ping/ping_sock.h"
 #include "ping.h"
 
@@ -12,7 +15,7 @@ static const char *TAG = "netdiag/ping";
  * Ping
  * ============================================================ */
 typedef struct {
-    const char *label; // caller must pass a string with static/program lifetime
+    char label[48];
     double *rtt_samples;
     int sample_count;
     int max_samples;
@@ -101,9 +104,19 @@ static void ping_target(const char *label, ip_addr_t target, netdiag_ping_result
     cfg.interval_ms = 10;
 
     ping_ctx_t *ctx = calloc(1, sizeof(ping_ctx_t));
-    ctx->label = label;
+    if (!ctx) {
+        if (out) out->ran = true;
+        ESP_LOGE(TAG, "Unable to allocate ping context for %s", label);
+        return;
+    }
+    strlcpy(ctx->label, label, sizeof(ctx->label));
     ctx->max_samples = cfg.count;
     ctx->rtt_samples = calloc(cfg.count, sizeof(double));
+    if (!ctx->rtt_samples) {
+        free(ctx);
+        if (out) out->ran = true;
+        return;
+    }
     ctx->out = out;
 
     esp_ping_callbacks_t cbs = {
@@ -113,16 +126,26 @@ static void ping_target(const char *label, ip_addr_t target, netdiag_ping_result
         .on_ping_end = on_ping_end,
     };
     esp_ping_handle_t ping;
-    esp_ping_new_session(&cfg, &cbs, &ping);
-    esp_ping_start(ping);
+    esp_err_t err = esp_ping_new_session(&cfg, &cbs, &ping);
+    bool session_created = (err == ESP_OK);
+    if (session_created) err = esp_ping_start(ping);
+    if (err != ESP_OK) {
+        if (session_created) esp_ping_delete_session(ping);
+        free(ctx->rtt_samples);
+        free(ctx);
+        if (out) out->ran = true;
+        ESP_LOGE(TAG, "Unable to start ping session for %s: %s", label, esp_err_to_name(err));
+    }
 }
 
 void ping_host(const char *host, netdiag_ping_result_t *out)
 {
+    if (out) *out = (netdiag_ping_result_t){ .ran = true };
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_RAW };
     struct addrinfo *res;
     if (getaddrinfo(host, NULL, &hints, &res) != 0) {
         ESP_LOGE(TAG, "DNS resolve failed for %s", host);
+        if (out) out->ran = true;
         return;
     }
     ip_addr_t target;
@@ -132,4 +155,28 @@ void ping_host(const char *host, netdiag_ping_result_t *out)
     freeaddrinfo(res);
 
     ping_target(host, target, out);
+}
+
+void ping_host_ipv6_scoped(const char *host, uint8_t scope_id, netdiag_ping_result_t *out)
+{
+    if (out) *out = (netdiag_ping_result_t){ .ran = true };
+    struct addrinfo hints = { .ai_family = AF_INET6, .ai_socktype = SOCK_RAW };
+    struct addrinfo *res;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0) {
+        ESP_LOGE(TAG, "IPv6 DNS resolve failed for %s", host);
+        if (out) out->ran = true;
+        return;
+    }
+    ip_addr_t target = {0};
+    const struct sockaddr_in6 *addr6 = (const struct sockaddr_in6 *)res->ai_addr;
+    memcpy(ip_2_ip6(&target), &addr6->sin6_addr, sizeof(addr6->sin6_addr));
+    ip6_addr_set_zone(ip_2_ip6(&target), scope_id);
+    target.type = IPADDR_TYPE_V6;
+    freeaddrinfo(res);
+    ping_target(host, target, out);
+}
+
+void ping_host_ipv6(const char *host, netdiag_ping_result_t *out)
+{
+    ping_host_ipv6_scoped(host, 0, out);
 }

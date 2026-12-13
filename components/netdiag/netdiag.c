@@ -1,5 +1,6 @@
 #include <sys/socket.h>
 #include <netdb.h>
+#include <string.h>
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -26,6 +27,7 @@ static bool s_has_report;
 static portMUX_TYPE s_report_mux = portMUX_INITIALIZER_UNLOCKED;
 static netdiag_report_cb_t s_report_cb;
 static void *s_report_cb_ctx;
+static uint32_t s_ipv6_generation;
 
 static void log_ping(const char *label, const netdiag_ping_result_t *r)
 {
@@ -45,9 +47,16 @@ static void netdiag_log_report(const netdiag_report_t *r)
     log_ping("gateway", &r->ping_gw);
     log_ping("1.1.1.1", &r->ping_1111);
     log_ping("google.com", &r->ping_google);
+    log_ping("gateway-v6", &r->ping_gw_v6);
+    log_ping("1.1.1.1-v6", &r->ping_1111_v6);
+    log_ping("google.com-v6", &r->ping_google_v6);
     if (r->tcp_google_80.ran) {
         ESP_LOGI(TAG, "  tcp google.com:%u %s (%.1fms)", r->tcp_google_80.port,
                  r->tcp_google_80.ok ? "OK" : "FAILED", r->tcp_google_80.connect_ms);
+    }
+    if (r->tcp_google_80_v6.ran) {
+        ESP_LOGI(TAG, "  IPv6 tcp google.com:%u %s (%.1fms)", r->tcp_google_80_v6.port,
+                 r->tcp_google_80_v6.ok ? "OK" : "FAILED", r->tcp_google_80_v6.connect_ms);
     }
     if (r->stun.ran) {
         ESP_LOGI(TAG, "  stun sent=%" PRIu32 " recv=%" PRIu32 " loss=%.1f%% ooo=%.1f%% "
@@ -65,6 +74,13 @@ static void netdiag_log_report(const netdiag_report_t *r)
         } else {
             ESP_LOGW(TAG, "  pmtud to 1.1.1.1: FAILED (error %d)", r->pmtud.error);
         }
+    }
+    if (r->ext_ip_v6.ran) {
+        ESP_LOGI(TAG, "  ext IPv6: %s", r->ext_ip_v6.ipv6_ok ? r->ext_ip_v6.ipv6 : "(failed)");
+    }
+    if (r->pmtud_v6.ran) {
+        if (r->pmtud_v6.ok) ESP_LOGI(TAG, "  pmtud IPv6 to 2606:4700:4700::1111: path MTU=%u bytes", r->pmtud_v6.pmtu);
+        else ESP_LOGW(TAG, "  pmtud IPv6 to 2606:4700:4700::1111: FAILED (error %d)", r->pmtud_v6.error);
     }
     ESP_LOGI(TAG, "=== end report (struct is %u bytes, BLE-ready) ===", (unsigned)sizeof(*r));
 }
@@ -100,11 +116,36 @@ esp_err_t netdiag_register_report_cb(netdiag_report_cb_t cb, void *ctx)
     return ESP_OK;
 }
 
-static void publish_report(const netdiag_report_t *report)
+static void publish_ipv6_report(const netdiag_report_t *report, uint32_t generation)
 {
     netdiag_report_cb_t cb;
     void *ctx;
     portENTER_CRITICAL(&s_report_mux);
+    if (generation != s_ipv6_generation) {
+        portEXIT_CRITICAL(&s_report_mux);
+        return;
+    }
+    s_report = *report;
+    s_has_report = true;
+    cb = s_report_cb;
+    ctx = s_report_cb_ctx;
+    portEXIT_CRITICAL(&s_report_mux);
+    if (cb) cb(ctx);
+}
+
+static void publish_v4_report(netdiag_report_t *report, uint32_t generation)
+{
+    netdiag_report_cb_t cb;
+    void *ctx;
+    portENTER_CRITICAL(&s_report_mux);
+    if (generation != s_ipv6_generation) {
+        memset(&report->ping_gw_v6, 0, sizeof(report->ping_gw_v6));
+        memset(&report->ping_1111_v6, 0, sizeof(report->ping_1111_v6));
+        memset(&report->ping_google_v6, 0, sizeof(report->ping_google_v6));
+        memset(&report->tcp_google_80_v6, 0, sizeof(report->tcp_google_80_v6));
+        memset(&report->ext_ip_v6, 0, sizeof(report->ext_ip_v6));
+        memset(&report->pmtud_v6, 0, sizeof(report->pmtud_v6));
+    }
     s_report = *report;
     s_has_report = true;
     cb = s_report_cb;
@@ -121,7 +162,20 @@ static void publish_report(const netdiag_report_t *report)
  * ============================================================ */
 static void netdiag_run_once(void)
 {
+    uint32_t generation;
+    portENTER_CRITICAL(&s_report_mux);
+    generation = s_ipv6_generation;
+    portEXIT_CRITICAL(&s_report_mux);
     netdiag_report_t report = { .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000) };
+    netdiag_report_t previous;
+    if (netdiag_copy_report(&previous)) {
+        report.ping_gw_v6 = previous.ping_gw_v6;
+        report.ping_1111_v6 = previous.ping_1111_v6;
+        report.ping_google_v6 = previous.ping_google_v6;
+        report.tcp_google_80_v6 = previous.tcp_google_80_v6;
+        report.ext_ip_v6 = previous.ext_ip_v6;
+        report.pmtud_v6 = previous.pmtud_v6;
+    }
 
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
     esp_netif_ip_info_t ip_info;
@@ -136,8 +190,18 @@ static void netdiag_run_once(void)
 
     report.captive_portal = netdiag_detect_captive_portal();
     if (report.captive_portal == NETDIAG_CAPTIVE_DETECTED) {
+        connect_ipv6_detail_t detail = {0};
+        connect_copy_ipv6_detail(&detail);
+        if (!detail.global_valid) {
+            memset(&report.ping_gw_v6, 0, sizeof(report.ping_gw_v6));
+            memset(&report.ping_1111_v6, 0, sizeof(report.ping_1111_v6));
+            memset(&report.ping_google_v6, 0, sizeof(report.ping_google_v6));
+            memset(&report.tcp_google_80_v6, 0, sizeof(report.tcp_google_80_v6));
+            memset(&report.ext_ip_v6, 0, sizeof(report.ext_ip_v6));
+            memset(&report.pmtud_v6, 0, sizeof(report.pmtud_v6));
+        }
         ESP_LOGW(TAG, "Captive portal detected -- stopping diagnostic pass");
-        publish_report(&report);
+        publish_v4_report(&report, generation);
         netdiag_log_report(&report);
         return;
     }
@@ -156,20 +220,95 @@ static void netdiag_run_once(void)
 
     pmtud_discover(&report.pmtud);
 
-    publish_report(&report);
+    connect_ipv6_detail_t detail = {0};
+    connect_copy_ipv6_detail(&detail);
+    if (!detail.global_valid) {
+        memset(&report.ping_gw_v6, 0, sizeof(report.ping_gw_v6));
+        memset(&report.ping_1111_v6, 0, sizeof(report.ping_1111_v6));
+        memset(&report.ping_google_v6, 0, sizeof(report.ping_google_v6));
+        memset(&report.tcp_google_80_v6, 0, sizeof(report.tcp_google_80_v6));
+        memset(&report.ext_ip_v6, 0, sizeof(report.ext_ip_v6));
+        memset(&report.pmtud_v6, 0, sizeof(report.pmtud_v6));
+    }
+
+    publish_v4_report(&report, generation);
     netdiag_log_report(&report);
+}
+
+static void netdiag_clear_ipv6(void);
+
+static void netdiag_run_ipv6(void)
+{
+    uint32_t generation;
+    portENTER_CRITICAL(&s_report_mux);
+    generation = s_ipv6_generation;
+    portEXIT_CRITICAL(&s_report_mux);
+    connect_ipv6_detail_t detail = {0};
+    connect_copy_ipv6_detail(&detail);
+    if (!detail.global_valid) { netdiag_clear_ipv6(); return; }
+    netdiag_report_t report = {0};
+    (void)netdiag_copy_report(&report);
+    report.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
+
+    if (detail.ra_router_valid && detail.ra_router[0])
+        ping_host_ipv6_scoped(detail.ra_router, detail.ra_router_scope_id, &report.ping_gw_v6);
+    ping_host_ipv6("2606:4700:4700::1111", &report.ping_1111_v6);
+    ping_host_ipv6("google.com", &report.ping_google_v6);
+    tcp_connect_test_ipv6("google.com", 80, &report.tcp_google_80_v6);
+    get_ext_ip_ipv6(&report.ext_ip_v6);
+    pmtud_discover_ipv6(&report.pmtud_v6);
+    connect_copy_ipv6_detail(&detail);
+    if (!detail.global_valid) { netdiag_clear_ipv6(); return; }
+    publish_ipv6_report(&report, generation);
+    netdiag_log_report(&report);
+}
+
+static void netdiag_clear_ipv6(void)
+{
+    netdiag_report_cb_t cb;
+    void *ctx;
+    portENTER_CRITICAL(&s_report_mux);
+    ++s_ipv6_generation;
+    memset(&s_report.ping_gw_v6, 0, sizeof(s_report.ping_gw_v6));
+    memset(&s_report.ping_1111_v6, 0, sizeof(s_report.ping_1111_v6));
+    memset(&s_report.ping_google_v6, 0, sizeof(s_report.ping_google_v6));
+    memset(&s_report.tcp_google_80_v6, 0, sizeof(s_report.tcp_google_80_v6));
+    memset(&s_report.ext_ip_v6, 0, sizeof(s_report.ext_ip_v6));
+    memset(&s_report.pmtud_v6, 0, sizeof(s_report.pmtud_v6));
+    cb = s_has_report ? s_report_cb : NULL;
+    ctx = s_report_cb_ctx;
+    portEXIT_CRITICAL(&s_report_mux);
+    if (cb) cb(ctx);
 }
 
 /* ============================================================
  * Event-driven trigger
  * ============================================================ */
 static SemaphoreHandle_t s_trigger;
+static portMUX_TYPE s_trigger_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_pending_triggers;
+enum { TRIGGER_V4 = 1U, TRIGGER_V6 = 2U, TRIGGER_V6_LOST = 4U };
+
+static void queue_trigger(uint32_t trigger)
+{
+    portENTER_CRITICAL(&s_trigger_mux);
+    s_pending_triggers |= trigger;
+    portEXIT_CRITICAL(&s_trigger_mux);
+    xSemaphoreGive(s_trigger);
+}
 
 static void connect_event_handler(connect_event_t event, void *ctx)
 {
     switch (event) {
         case CONNECT_EVENT_GOT_IP:
-            xSemaphoreGive(s_trigger); // wake netdiag_task for a fresh pass
+            queue_trigger(TRIGGER_V4);
+            break;
+        case CONNECT_EVENT_GOT_IP6:
+            queue_trigger(TRIGGER_V6);
+            break;
+        case CONNECT_EVENT_IP6_LOST:
+            netdiag_clear_ipv6();
+            queue_trigger(TRIGGER_V6_LOST);
             break;
         case CONNECT_EVENT_LINK_UP:
             s_link_up = true;
@@ -192,8 +331,23 @@ static void netdiag_task(void *arg)
 {
     for (;;) {
         xSemaphoreTake(s_trigger, portMAX_DELAY);
-        ESP_LOGI(TAG, "IP acquired -- running diagnostic pass");
-        netdiag_run_once();
+        portENTER_CRITICAL(&s_trigger_mux);
+        uint32_t triggers = s_pending_triggers;
+        s_pending_triggers = 0;
+        portEXIT_CRITICAL(&s_trigger_mux);
+        if (triggers & TRIGGER_V6_LOST) netdiag_clear_ipv6();
+        if (triggers & TRIGGER_V4) {
+            ESP_LOGI(TAG, "IPv4 acquired -- running diagnostic pass");
+            netdiag_run_once();
+        }
+        if (triggers & TRIGGER_V6) {
+            ESP_LOGI(TAG, "IPv6 acquired -- running IPv6 diagnostic pass");
+            netdiag_run_ipv6();
+        } else if (triggers & TRIGGER_V4) {
+            connect_ipv6_detail_t detail = {0};
+            connect_copy_ipv6_detail(&detail);
+            if (detail.global_valid) netdiag_run_ipv6();
+        }
     }
 }
 
@@ -202,7 +356,7 @@ static void netdiag_task(void *arg)
  * ============================================================ */
 static void cmd_trigger(void *ctx)
 {
-    xSemaphoreGive(s_trigger);
+    queue_trigger(TRIGGER_V4 | TRIGGER_V6);
 }
 
 esp_err_t netdiag_start(void)
@@ -216,7 +370,6 @@ esp_err_t netdiag_start(void)
         s_trigger = NULL;
         return ESP_ERR_NO_MEM;
     }
-
     esp_err_t err = diag_cmd_register("netdiag", "Run IP diagnostics (gateway/captive/ping/TCP/STUN/ext-IP/PMTUD)", cmd_trigger, NULL);
     if (err != ESP_OK) {
         vTaskDelete(task);

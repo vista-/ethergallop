@@ -11,6 +11,7 @@ extern "C" {
 #define ROUTE_PROBE_MAX_HOPS 64
 #define ROUTE_PROBE_DISCOVERY_TTL 30
 #define ROUTE_PROBE_HOST_MAX 254
+#define ROUTE_PROBE_ADDRESS_MAX 46
 
 typedef enum {
     ROUTE_PROBE_MODE_PING,
@@ -31,7 +32,7 @@ typedef enum {
 typedef struct {
     uint8_t ttl;
     route_probe_status_t status;
-    char responder[16];
+    char responder[ROUTE_PROBE_ADDRESS_MAX];
     float rtt_ms;
     int error_code;
 } route_probe_hop_t;
@@ -40,6 +41,7 @@ typedef struct {
     bool valid;
     bool active;
     route_probe_mode_t mode;
+    int family; /* AF_INET or AF_INET6 */
     uint32_t round;
     int error_code;
     char target[ROUTE_PROBE_HOST_MAX];

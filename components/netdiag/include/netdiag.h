@@ -46,7 +46,7 @@ typedef struct {
 typedef struct {
     bool ran;
     bool ok;
-    uint16_t pmtu; // IPv4 path MTU in bytes, including the IPv4 header; valid only if ok
+    uint16_t pmtu; // IP path MTU in bytes; valid only if ok
     int error;     // errno captured at the point of failure; 0 if ok or not run
 } netdiag_pmtud_result_t;
 
@@ -66,6 +66,12 @@ typedef struct {
     netdiag_stun_result_t stun;
     netdiag_ext_ip_result_t ext_ip;
     netdiag_pmtud_result_t pmtud;
+    netdiag_ping_result_t ping_gw_v6;
+    netdiag_ping_result_t ping_1111_v6;
+    netdiag_ping_result_t ping_google_v6;
+    netdiag_tcp_result_t tcp_google_80_v6;
+    netdiag_ext_ip_result_t ext_ip_v6;
+    netdiag_pmtud_result_t pmtud_v6;
 } netdiag_report_t;
 
 #pragma pack(pop)

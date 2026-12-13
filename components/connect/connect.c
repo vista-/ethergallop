@@ -8,17 +8,17 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_eth.h"
-#include "esp_random.h"
 #include "esp_pm.h"
 #include "esp_netif_net_stack.h"
 #include "lwip/sockets.h"
 #include "lwip/icmp6.h"
 #include "lwip/prot/icmp6.h" // ICMP6_TYPE_RA and other ICMPv6 type constants
 #include "lwip/netif.h"
+#include "lwip/dns.h"
+#include "lwip/dhcp6.h"
+#include "lwip/tcpip.h"
 #include "lwip/dhcp.h" // struct dhcp -- see the caveat in ip_event_handler()
 #include "lwip/pbuf.h" // pbuf_copy_partial() -- for reading option bytes in lwip_dhcp_on_extra_option()
-#include "net_tlv.h"
-#include "dhcp6_proto.h"
 #include "icmp6_ra_proto.h"
 #include "connect.h"
 
@@ -49,6 +49,42 @@ static TaskHandle_t s_ra_task = NULL;
 static bool s_ra_task_started = false;
 static connect_dhcp_detail_t s_dhcp_detail;
 static portMUX_TYPE s_dhcp_detail_mux = portMUX_INITIALIZER_UNLOCKED;
+static connect_ipv6_detail_t s_ipv6_detail;
+static TickType_t s_ra_expiry_tick;
+
+static void reset_ipv6_state_locked(void)
+{
+    bool dhcp6_enabled = s_ipv6_detail.dhcp6_enabled;
+    memset(&s_ipv6_detail, 0, sizeof(s_ipv6_detail));
+    s_ipv6_detail.dhcp6_enabled = dhcp6_enabled;
+    s_ra_expiry_tick = 0;
+}
+
+static void copy_ipv6_dns(char *main_dns, size_t main_len, char *backup_dns, size_t backup_len)
+{
+    main_dns[0] = '\0';
+    backup_dns[0] = '\0';
+    LOCK_TCPIP_CORE();
+    for (u8_t i = 0; i < DNS_MAX_SERVERS; i++) {
+        const ip_addr_t *dns = dns_getserver(i);
+        if (!dns || !IP_IS_V6(dns)) continue;
+        if (!main_dns[0]) inet_ntop(AF_INET6, ip_2_ip6(dns), main_dns, main_len);
+        else if (!backup_dns[0]) inet_ntop(AF_INET6, ip_2_ip6(dns), backup_dns, backup_len);
+        else break;
+    }
+    UNLOCK_TCPIP_CORE();
+}
+
+static void refresh_ipv6_dns_snapshot(void)
+{
+    char main_dns[46] = {0}, backup_dns[46] = {0};
+    copy_ipv6_dns(main_dns, sizeof(main_dns), backup_dns, sizeof(backup_dns));
+    if (!main_dns[0] && !backup_dns[0]) return;
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    strlcpy(s_ipv6_detail.dns_main, main_dns, sizeof(s_ipv6_detail.dns_main));
+    strlcpy(s_ipv6_detail.dns_backup, backup_dns, sizeof(s_ipv6_detail.dns_backup));
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+}
 
 const connect_dhcp_detail_t *connect_get_dhcp_detail(void)
 {
@@ -60,6 +96,21 @@ void connect_copy_dhcp_detail(connect_dhcp_detail_t *detail)
     if (!detail) return;
     portENTER_CRITICAL(&s_dhcp_detail_mux);
     *detail = s_dhcp_detail;
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+}
+
+void connect_copy_ipv6_detail(connect_ipv6_detail_t *detail)
+{
+    if (!detail) return;
+    refresh_ipv6_dns_snapshot();
+    TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    if (s_ipv6_detail.ra_router_valid && (int32_t)(now - s_ra_expiry_tick) >= 0) {
+        s_ipv6_detail.ra_router_valid = false;
+        s_ipv6_detail.ra_router[0] = '\0';
+        s_ipv6_detail.ra_router_lifetime_s = 0;
+    }
+    *detail = s_ipv6_detail;
     portEXIT_CRITICAL(&s_dhcp_detail_mux);
 }
 
@@ -113,12 +164,15 @@ esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx)
             // doesn't miss a transition that already happened.
             bool link_up;
             bool have_ip;
+            bool have_ip6;
             portENTER_CRITICAL(&s_dhcp_detail_mux);
             link_up = s_link_up;
             have_ip = s_have_ip;
+            have_ip6 = s_ipv6_detail.global_valid;
             portEXIT_CRITICAL(&s_dhcp_detail_mux);
             if (link_up) cb(CONNECT_EVENT_LINK_UP, ctx);
             if (have_ip) cb(CONNECT_EVENT_GOT_IP, ctx);
+            if (have_ip6) cb(CONNECT_EVENT_GOT_IP6, ctx);
             return ESP_OK;
         }
     }
@@ -153,6 +207,7 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         s_dhcp_detail.num_raw_options = 0;
         s_dhcp_detail.capport_option_present = false;
         s_dhcp_detail.capport_option_captive = false;
+        reset_ipv6_state_locked();
         portEXIT_CRITICAL(&s_dhcp_detail_mux);
         if (s_ra_task) {
             if (!s_ra_task_started) {
@@ -177,6 +232,7 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         s_link_up = false;
         s_have_ip = false; // addressing is no longer considered valid once the link drops
         memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
+        reset_ipv6_state_locked();
         portEXIT_CRITICAL(&s_dhcp_detail_mux);
         xEventGroupClearBits(s_evt, BIT_GOT_IP);
         if (s_ra_task && s_ra_task_started) vTaskSuspend(s_ra_task);
@@ -187,6 +243,7 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         if (s_operation == CONNECT_OP_LINK_OFF) s_operation = CONNECT_OP_NONE;
         portEXIT_CRITICAL(&s_operation_mux);
         if (changed) dispatch_event(CONNECT_EVENT_LINK_DOWN);
+        dispatch_event(CONNECT_EVENT_IP6_LOST);
     }
 }
 
@@ -237,6 +294,30 @@ void lwip_dhcp_on_extra_option(struct dhcp *dhcp, uint8_t state, uint8_t option,
 
 static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
 {
+    if (id == IP_EVENT_GOT_IP6) {
+        ip_event_got_ip6_t *event = (ip_event_got_ip6_t *)event_data;
+        char address[46] = {0};
+        const esp_ip6_addr_t *ip6 = &event->ip6_info.ip;
+        inet_ntop(AF_INET6, ip6->addr, address, sizeof(address));
+        esp_ip6_addr_type_t addr_type = esp_netif_ip6_get_addr_type(ip6);
+        bool link_local = addr_type == ESP_IP6_ADDR_IS_LINK_LOCAL;
+        bool global = addr_type == ESP_IP6_ADDR_IS_GLOBAL;
+        bool changed;
+        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        changed = global && !s_ipv6_detail.global_valid;
+        if (link_local) {
+            strlcpy(s_ipv6_detail.link_local_addr, address, sizeof(s_ipv6_detail.link_local_addr));
+            s_ipv6_detail.link_local_valid = true;
+        } else if (global) {
+            strlcpy(s_ipv6_detail.global_addr, address, sizeof(s_ipv6_detail.global_addr));
+            s_ipv6_detail.global_valid = true;
+        }
+        portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        ESP_LOGI(TAG, "IPv6 address configured: %s", address);
+        refresh_ipv6_dns_snapshot();
+        if (changed) dispatch_event(CONNECT_EVENT_GOT_IP6);
+        return;
+    }
     if (id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
 
@@ -296,139 +377,12 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
 }
 
 /* ============================================================
- * DHCPv6
- * ============================================================ */
-static dhcp6_duid_ll_t build_duid_ll(const uint8_t *mac)
-{
-    dhcp6_duid_ll_t duid = {
-        .duid_type = htons(3), // DUID-LL
-        .hw_type = htons(1),   // Ethernet
-    };
-    memcpy(duid.mac, mac, 6);
-    return duid;
-}
-
-static int dhcp6_open_and_bind(void)
-{
-    int sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock < 0) { ESP_LOGE(TAG, "DHCPv6 socket failed: %s", strerror(errno)); return -1; }
-    struct sockaddr_in6 local = { .sin6_family = AF_INET6, .sin6_port = htons(DHCP6_CLIENT_PORT) };
-    if (bind(sock, (struct sockaddr *)&local, sizeof(local)) < 0) {
-        ESP_LOGE(TAG, "DHCPv6 bind failed: %s", strerror(errno));
-        close(sock);
-        return -1;
-    }
-    struct timeval tv = { .tv_sec = 3 };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    return sock;
-}
-
-/* O bit only: ask for config (e.g. DNS) without requesting an address */
-static void dhcp6_information_request(const uint8_t *mac)
-{
-    int sock = dhcp6_open_and_bind();
-    if (sock < 0) return;
-
-    dhcp6_duid_ll_t duid = build_duid_ll(mac);
-
-    uint8_t msg[128];
-    dhcp6_msg_hdr_t *hdr = (dhcp6_msg_hdr_t *)msg;
-    hdr->msg_type = DHCP6_INFO_REQUEST;
-    esp_fill_random(hdr->transaction_id, sizeof(hdr->transaction_id));
-    int off = sizeof(*hdr);
-
-    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_CLIENTID,
-                           (const uint8_t *)&duid, sizeof(duid));
-    uint16_t elapsed = 0;
-    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_ELAPSED_TIME,
-                           (const uint8_t *)&elapsed, sizeof(elapsed));
-    uint16_t oro_dns = htons(DHCP6_OPT_DNS_SERVERS);
-    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_ORO,
-                           (const uint8_t *)&oro_dns, sizeof(oro_dns));
-
-    struct sockaddr_in6 dst = { .sin6_family = AF_INET6, .sin6_port = htons(DHCP6_SERVER_PORT) };
-    inet_pton(AF_INET6, "ff02::1:2", &dst.sin6_addr);
-    // Multicast sends need to know which interface to egress -- verify
-    // this against your netif's actual scope/interface index.
-    dst.sin6_scope_id = 1; // placeholder, see caveat in chat
-
-    sendto(sock, msg, off, 0, (struct sockaddr *)&dst, sizeof(dst));
-
-    uint8_t reply[512];
-    int n = recv(sock, reply, sizeof(reply), 0);
-    const dhcp6_msg_hdr_t *reply_hdr = (const dhcp6_msg_hdr_t *)reply;
-    if (n >= (int)sizeof(*reply_hdr) && reply_hdr->msg_type == DHCP6_REPLY) {
-        ESP_LOGI(TAG, "DHCPv6 Information-Request: got Reply (%d bytes)", n);
-        // TODO: walk reply+sizeof(dhcp6_msg_hdr_t)..n as options with
-        // net_tlv_reader_t (NET_TLV_FORMAT_TYPE16_LEN16), same pattern
-        // used to build this request; DHCP6_OPT_DNS_SERVERS (23) holds
-        // one or more 16-byte IPv6 addresses.
-    } else {
-        ESP_LOGW(TAG, "DHCPv6 Information-Request: no reply (timeout)");
-    }
-    close(sock);
-}
-
-/* M bit set: Solicit with Rapid Commit for a real address lease.
- * Only covers the Rapid Commit path (Solicit -> Reply). If the server
- * doesn't support Rapid Commit, RFC 8415 requires falling back to
- * Solicit -> Advertise -> Request -> Reply, which isn't implemented
- * here -- this will just time out in that case. */
-static void dhcp6_solicit_rapid_commit(const uint8_t *mac)
-{
-    int sock = dhcp6_open_and_bind();
-    if (sock < 0) return;
-
-    dhcp6_duid_ll_t duid = build_duid_ll(mac);
-
-    uint8_t msg[128];
-    dhcp6_msg_hdr_t *hdr = (dhcp6_msg_hdr_t *)msg;
-    hdr->msg_type = DHCP6_SOLICIT;
-    esp_fill_random(hdr->transaction_id, sizeof(hdr->transaction_id));
-    int off = sizeof(*hdr);
-
-    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_CLIENTID,
-                           (const uint8_t *)&duid, sizeof(duid));
-    uint16_t elapsed = 0;
-    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_ELAPSED_TIME,
-                           (const uint8_t *)&elapsed, sizeof(elapsed));
-    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_RAPID_COMMIT, NULL, 0);
-
-    dhcp6_ia_na_t ia_na = {0};
-    memcpy(&ia_na.iaid, mac + 2, 4); // cheap stable IAID derived from MAC tail
-    net_tlv_writer_append(msg, &off, NET_TLV_FORMAT_TYPE16_LEN16, DHCP6_OPT_IA_NA,
-                           (const uint8_t *)&ia_na, sizeof(ia_na));
-
-    struct sockaddr_in6 dst = { .sin6_family = AF_INET6, .sin6_port = htons(DHCP6_SERVER_PORT) };
-    inet_pton(AF_INET6, "ff02::1:2", &dst.sin6_addr);
-    dst.sin6_scope_id = 1; // same caveat as above
-
-    sendto(sock, msg, off, 0, (struct sockaddr *)&dst, sizeof(dst));
-
-    uint8_t reply[512];
-    int n = recv(sock, reply, sizeof(reply), 0);
-    const dhcp6_msg_hdr_t *reply_hdr = (const dhcp6_msg_hdr_t *)reply;
-    if (n >= (int)sizeof(*reply_hdr) && reply_hdr->msg_type == DHCP6_REPLY) {
-        ESP_LOGI(TAG, "DHCPv6 Solicit (rapid commit): got Reply (%d bytes)", n);
-        // TODO: walk options for IA_NA (3) -> sub-option IAADDR (5), which
-        // holds the leased IPv6 address + preferred/valid lifetimes.
-    } else {
-        ESP_LOGW(TAG, "DHCPv6 Solicit: no Reply -- server may not support "
-                      "Rapid Commit (Advertise/Request fallback not implemented)");
-    }
-    close(sock);
-}
-
-/* ============================================================
  * IPv6 Router Advertisement detection
  * ============================================================ */
 static void ra_task(void *arg)
 {
+    (void)arg;
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-    esp_eth_handle_t eth_handle = (esp_eth_handle_t)arg;
-    uint8_t our_mac[6];
-    esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, our_mac);
 
     int sock = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
     if (sock < 0) {
@@ -436,11 +390,17 @@ static void ra_task(void *arg)
         vTaskDelete(NULL);
     }
 
+    struct timeval rx_timeout = { .tv_sec = 1 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rx_timeout, sizeof(rx_timeout));
+
     uint8_t buf[512];
     for (;;) {
         struct sockaddr_in6 src = {0};
         socklen_t slen = sizeof(src);
         int n = recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr *)&src, &slen);
+        // Also refresh resolver state on timeout: lwIP's DHCPv6 client
+        // processes the RA independently and may install DNS just after it.
+        refresh_ipv6_dns_snapshot();
         if (n < (int)sizeof(icmp6_ra_hdr_t)) continue;
 
         const icmp6_ra_hdr_t *ra = (const icmp6_ra_hdr_t *)buf;
@@ -450,15 +410,21 @@ static void ra_task(void *arg)
 
         char addrstr[46];
         inet_ntop(AF_INET6, &src.sin6_addr, addrstr, sizeof(addrstr));
+        struct netif *netif = esp_netif_get_netif_impl(s_eth_netif);
+        uint8_t ifindex = netif ? netif_get_index(netif) : 0;
+        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        s_ipv6_detail.ra_seen = true;
+        s_ipv6_detail.ra_managed = m_bit;
+        s_ipv6_detail.ra_other = o_bit;
+        s_ipv6_detail.ra_router_lifetime_s = ntohs(ra->router_lifetime);
+        s_ipv6_detail.ra_router_valid = ntohs(ra->router_lifetime) > 0;
+        s_ipv6_detail.ra_router_scope_id = src.sin6_scope_id ? src.sin6_scope_id : ifindex;
+        strlcpy(s_ipv6_detail.ra_router, addrstr, sizeof(s_ipv6_detail.ra_router));
+        s_ra_expiry_tick = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)ntohs(ra->router_lifetime) * 1000U);
+        portEXIT_CRITICAL(&s_dhcp_detail_mux);
         ESP_LOGI(TAG, "RA from %s: M=%d O=%d", addrstr, m_bit, o_bit);
 
-        if (m_bit) {
-            ESP_LOGI(TAG, "M bit set -> requesting stateful DHCPv6 lease");
-            dhcp6_solicit_rapid_commit(our_mac);
-        } else if (o_bit) {
-            ESP_LOGI(TAG, "O bit set (M clear) -> requesting DHCPv6 info-only");
-            dhcp6_information_request(our_mac);
-        }
+        if (m_bit) ESP_LOGW(TAG, "RA M bit set; stateful DHCPv6 IA_NA is not supported by ESP-IDF lwIP");
     }
 }
 
@@ -496,11 +462,42 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
         esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
         goto fail;
     }
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_GOT_IP6, ip_event_handler, NULL);
+    if (err != ESP_OK) {
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
+        esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
+        goto fail;
+    }
+
+#if CONFIG_LWIP_IPV6_DHCP6
+    struct netif *lwip_netif = esp_netif_get_netif_impl(s_eth_netif);
+    if (!lwip_netif) {
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_GOT_IP6, ip_event_handler);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
+        esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
+        err = ESP_ERR_INVALID_STATE;
+        goto fail;
+    }
+    LOCK_TCPIP_CORE();
+    err_t dhcp6_err = dhcp6_enable_stateless(lwip_netif);
+    UNLOCK_TCPIP_CORE();
+    if (dhcp6_err != ERR_OK) {
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_GOT_IP6, ip_event_handler);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
+        esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
+        err = ESP_FAIL;
+        goto fail;
+    }
+    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    s_ipv6_detail.dhcp6_enabled = true;
+    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+#endif
 
     s_ra_task_started = false;
     if (xTaskCreate(ra_task, "ra", 4096, (void *)eth_handle, 5, &s_ra_task) != pdPASS) {
         s_ra_task = NULL;
         esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_GOT_IP6, ip_event_handler);
         esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
         err = ESP_ERR_NO_MEM;
         goto fail;
@@ -511,6 +508,7 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
         vTaskDelete(s_ra_task);
         s_ra_task = NULL;
         esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
+        esp_event_handler_unregister(IP_EVENT, IP_EVENT_GOT_IP6, ip_event_handler);
         esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, eth_event_handler);
         goto fail;
     }
@@ -581,9 +579,11 @@ esp_err_t connect_set_link(bool enabled)
         s_link_up = false;
         s_have_ip = false;
         memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
+        reset_ipv6_state_locked();
         portEXIT_CRITICAL(&s_dhcp_detail_mux);
         xEventGroupClearBits(s_evt, BIT_GOT_IP);
         if (changed) dispatch_event(CONNECT_EVENT_LINK_DOWN);
+        dispatch_event(CONNECT_EVENT_IP6_LOST);
         // stop may not generate DISCONNECTED if carrier was already absent.
     }
     // Carrier may arrive later or remain absent indefinitely.

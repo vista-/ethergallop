@@ -18,6 +18,8 @@ typedef enum {
     CONNECT_EVENT_LINK_DOWN, // physical link down -- any prior IP is considered invalid
     CONNECT_EVENT_GOT_IP,    // DHCPv4 lease obtained -- IP-based tests may now run
     CONNECT_EVENT_IP_LOST,   // IPv4 lease cleared while physical link remains up
+    CONNECT_EVENT_GOT_IP6,   // IPv6 global address configured
+    CONNECT_EVENT_IP6_LOST,  // IPv6 global address removed or link lost
 } connect_event_t;
 
 typedef void (*connect_event_cb_t)(connect_event_t event, void *ctx);
@@ -67,6 +69,24 @@ typedef struct {
 } connect_dhcp_detail_t;
 #pragma pack(pop)
 
+/** Fixed-size snapshot of IPv6 address, RA and DHCPv6 information. */
+typedef struct {
+    bool global_valid;
+    bool link_local_valid;
+    bool ra_seen;
+    bool ra_router_valid;
+    bool ra_managed;
+    bool ra_other;
+    bool dhcp6_enabled; // lwIP stateless DHCPv6 client enabled; not a reply indicator
+    uint16_t ra_router_lifetime_s;
+    uint8_t ra_router_scope_id; // ifindex to use with link-local RA router addresses
+    char global_addr[46];
+    char link_local_addr[46];
+    char dns_main[46];
+    char dns_backup[46];
+    char ra_router[46];
+} connect_ipv6_detail_t;
+
 /**
  * Returns the most recently obtained DHCPv4 lease's details.
  *
@@ -75,6 +95,7 @@ typedef struct {
  */
 const connect_dhcp_detail_t *connect_get_dhcp_detail(void);
 void connect_copy_dhcp_detail(connect_dhcp_detail_t *detail);
+void connect_copy_ipv6_detail(connect_ipv6_detail_t *detail);
 void connect_copy_report_state(bool *link_up, bool *have_ip, connect_dhcp_detail_t *detail);
 
 /**
@@ -89,8 +110,9 @@ esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx);
 /**
  * Starts Ethernet + IPv4/IPv6 connectivity handling for an already
  * installed esp_eth_handle_t: registers link/DHCPv4-lease logging,
- * starts the driver, and launches the IPv6 RA monitor (which
- * triggers DHCPv6 automatically based on the M/O bits it observes).
+ * starts the driver, and launches the IPv6 RA monitor. lwIP handles
+ * SLAAC and stateless DHCPv6 (O=1, M=0) from received advertisements.
+ * ESP-IDF lwIP does not implement stateful DHCPv6 IA_NA (M=1).
  * The RA monitor itself is paused/resumed on link down/up, same as
  * any other connect_register_event_cb() subscriber.
  *

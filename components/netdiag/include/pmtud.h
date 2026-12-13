@@ -26,6 +26,7 @@ extern "C" {
  * out may be NULL if the caller doesn't want the result recorded.
  */
 void pmtud_discover(netdiag_pmtud_result_t *out);
+void pmtud_discover_ipv6(netdiag_pmtud_result_t *out);
 
 #ifdef __cplusplus
 }

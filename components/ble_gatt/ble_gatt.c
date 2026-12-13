@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include "esp_mac.h"
 #include "board_profile.h"
 #include "ble_gatt.h"
@@ -419,7 +420,8 @@ static const char *captive_status_name(netdiag_captive_status_t status)
     }
 }
 
-static bool add_netdiag(cJSON *parent, const netdiag_report_t *report)
+static bool add_netdiag(cJSON *parent, const netdiag_report_t *report,
+                        const connect_ipv6_detail_t *ipv6_detail)
 {
     cJSON *object = cJSON_CreateObject();
     if (!object) return false;
@@ -475,6 +477,50 @@ static bool add_netdiag(cJSON *parent, const netdiag_report_t *report)
     else ok = false;
     if (ok && cJSON_AddItemToObject(object, "pmtud", pmtud)) pmtud = NULL;
     else ok = false;
+    cJSON *ipv6 = ok ? cJSON_CreateObject() : NULL;
+    cJSON *tcp6 = ok ? cJSON_CreateObject() : NULL;
+    cJSON *ext6 = ok ? cJSON_CreateObject() : NULL;
+    cJSON *pmtud6 = ok ? cJSON_CreateObject() : NULL;
+    if (ok) {
+        ok = ipv6 && tcp6 && ext6 && pmtud6 &&
+             add_bool(ipv6, "configured", ipv6_detail->global_valid) &&
+             add_string(ipv6, "address", ipv6_detail->global_addr) &&
+             add_string(ipv6, "linkLocalAddress", ipv6_detail->link_local_addr) &&
+             add_bool(ipv6, "raSeen", ipv6_detail->ra_seen) &&
+             add_string(ipv6, "router", ipv6_detail->ra_router) &&
+             add_number(ipv6, "routerLifetimeS", ipv6_detail->ra_router_lifetime_s) &&
+             add_bool(ipv6, "raManaged", ipv6_detail->ra_managed) &&
+             add_bool(ipv6, "raOther", ipv6_detail->ra_other) &&
+             add_bool(ipv6, "dhcp6Enabled", ipv6_detail->dhcp6_enabled) &&
+             add_string(ipv6, "dnsMain", ipv6_detail->dns_main) &&
+             add_string(ipv6, "dnsBackup", ipv6_detail->dns_backup) &&
+             add_ping(ipv6, "pingGateway", &report->ping_gw_v6) &&
+             add_ping(ipv6, "ping1111", &report->ping_1111_v6) &&
+             add_ping(ipv6, "pingGoogle", &report->ping_google_v6) &&
+             add_bool(tcp6, "ran", report->tcp_google_80_v6.ran) &&
+             add_bool(tcp6, "ok", report->tcp_google_80_v6.ok) &&
+             add_number(tcp6, "port", report->tcp_google_80_v6.port) &&
+             add_number(tcp6, "connectMs", report->tcp_google_80_v6.connect_ms) &&
+             add_bool(ext6, "ran", report->ext_ip_v6.ran) &&
+             add_bool(ext6, "ok", report->ext_ip_v6.ipv6_ok) &&
+             add_string(ext6, "address", report->ext_ip_v6.ipv6) &&
+             add_bool(pmtud6, "ran", report->pmtud_v6.ran) &&
+             add_bool(pmtud6, "ok", report->pmtud_v6.ok) &&
+             add_number(pmtud6, "pmtu", report->pmtud_v6.pmtu) &&
+             add_number(pmtud6, "error", report->pmtud_v6.error);
+        if (ok && cJSON_AddItemToObject(ipv6, "tcpGoogle80", tcp6)) tcp6 = NULL;
+        else ok = false;
+        if (ok && cJSON_AddItemToObject(ipv6, "externalIp", ext6)) ext6 = NULL;
+        else ok = false;
+        if (ok && cJSON_AddItemToObject(ipv6, "pmtud", pmtud6)) pmtud6 = NULL;
+        else ok = false;
+        if (ok && cJSON_AddItemToObject(object, "ipv6", ipv6)) ipv6 = NULL;
+        else ok = false;
+    }
+    cJSON_Delete(ipv6);
+    cJSON_Delete(tcp6);
+    cJSON_Delete(ext6);
+    cJSON_Delete(pmtud6);
     if (!ok) {
         cJSON_Delete(tcp);
         cJSON_Delete(stun);
@@ -518,6 +564,8 @@ static bool add_route_probe(cJSON *parent, const route_probe_report_t *report)
     }
     bool ok = add_bool(object, "active", report->active) &&
               add_string(object, "mode", route_probe_mode_name(report->mode)) &&
+              add_string(object, "family", report->family == AF_INET6 ? "ipv6" :
+                                            report->family == AF_INET ? "ipv4" : "unknown") &&
               add_string(object, "target", report->target) &&
               add_number(object, "round", report->round) &&
               add_number(object, "errorCode", report->error_code);
@@ -552,6 +600,7 @@ static bool add_route_probe(cJSON *parent, const route_probe_report_t *report)
 static esp_err_t serialize_report(void)
 {
     connect_dhcp_detail_t dhcp;
+    connect_ipv6_detail_t ipv6_detail;
     netdiag_report_t netdiag;
     static route_probe_report_t route_probe;
     lldp_neighbor_t neighbor;
@@ -559,6 +608,7 @@ static esp_err_t serialize_report(void)
     bool link_up;
     bool have_ip;
     connect_copy_report_state(&link_up, &have_ip, &dhcp);
+    connect_copy_ipv6_detail(&ipv6_detail);
     bool has_report = netdiag_copy_report(&netdiag);
     bool has_route_probe = route_probe_copy_report(&route_probe);
     bool has_ptp = ptp_probe_get_report(&ptp) == ESP_OK;
@@ -574,13 +624,14 @@ static esp_err_t serialize_report(void)
               add_string(data, "boardVersion", ETHERGALLOP_BOARD_VERSION) &&
               add_string(data, "firmwareVersion", firmware_version) &&
               add_bool(data, "linkUp", link_up) &&
-              add_bool(data, "ipv4Configured", link_up && have_ip);
+              add_bool(data, "ipv4Configured", link_up && have_ip) &&
+              add_bool(data, "ipv6Configured", link_up && ipv6_detail.global_valid);
     if (ok) {
         if (link_up && have_ip && dhcp.valid) ok = add_dhcp(data, &dhcp);
         else ok = cJSON_AddNullToObject(data, "dhcp") != NULL;
     }
     if (ok) {
-        if (link_up && have_ip && s_have_netdiag && has_report) ok = add_netdiag(data, &netdiag);
+        if (link_up && s_have_netdiag && has_report) ok = add_netdiag(data, &netdiag, &ipv6_detail);
         else ok = cJSON_AddNullToObject(data, "netdiag") != NULL;
     }
     if (ok) {
@@ -1418,6 +1469,8 @@ static void on_connect_event(connect_event_t event, void *ctx)
         case CONNECT_EVENT_LINK_DOWN: queued.type = BLE_EVENT_LINK_DOWN; break;
         case CONNECT_EVENT_IP_LOST: queued.type = BLE_EVENT_IP_LOST; break;
         case CONNECT_EVENT_GOT_IP: queued.type = BLE_EVENT_GOT_IP; break;
+        case CONNECT_EVENT_GOT_IP6:
+        case CONNECT_EVENT_IP6_LOST: queued.type = BLE_EVENT_REFRESH; break;
         default: return;
     }
     enqueue_event(&queued);
