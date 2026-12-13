@@ -1,6 +1,7 @@
 .cache/
 .vscode/
 build/
+CMakeUserPresets.json
 .DS_Store
 managed_components/
 graphify-out/

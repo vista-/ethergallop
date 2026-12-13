@@ -25,5 +25,5 @@
 #elif defined(CONFIG_IDF_TARGET_ESP32P4)
 #define ETHERGALLOP_BOARD_VERSION "dev-WS-P4-ETH"
 #else
-#error "Select a supported EtherGallop board in menuconfig"
+#error "Select a supported EtherGallop board preset"
 #endif
