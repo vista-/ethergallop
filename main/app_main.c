@@ -4,7 +4,6 @@
 #include "ptp_probe.h"
 #include "netdiag.h"
 #include "route_probe.h"
-#include "sfp_dom.h"
 #include "diag_console.h"
 #include "esp_log.h"
 #if CONFIG_IDF_TARGET_ESP32S3
@@ -88,13 +87,6 @@ void app_main(void)
     startup_check(ble_gatt_start());
     startup_check(lldp_start(eth_handle));
 #endif
-
-    // On-demand SFP DOM/DDM query -- no auto-trigger (see sfp_dom.h),
-    // only reachable via `run sfp`. GPIOs are placeholders: update
-    // SFP_DOM_I2C_*_GPIO_PLACEHOLDER in sfp_dom.h for your board's
-    // actual SFP cage wiring.
-
-    //ESP_ERROR_CHECK(sfp_dom_start(SFP_DOM_I2C_SDA_GPIO_PLACEHOLDER, SFP_DOM_I2C_SCL_GPIO_PLACEHOLDER));
 
     // UART console: "list" shows registered on-demand diagnostics
     // and capture controls; "run <name>" fires one manually. BLE

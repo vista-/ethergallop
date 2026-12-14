@@ -23,7 +23,7 @@ static const char *TAG = "ptp_probe";
 #define PTP_PROBE_POLL_MS    1000
 
 // Same esp_netif ifkey used for the L2TAP binds elsewhere in this
-// project (lldp.c, rfc2544_engine.c) -- ptpd_start() takes a plain
+// project (lldp.c) -- ptpd_start() takes a plain
 // interface name string, confirmed against esp_ptp's public header.
 #define PTP_PROBE_IFNAME "ETH_DEF"
 
@@ -46,7 +46,7 @@ extern int ptp_clock_sw_init(const struct timespec *initial_ts);
 
 static SemaphoreHandle_t s_trigger;
 static bool s_use_sw_clock;
-static bool s_ran; // probe runs once, not on every GOT_IP -- same reasoning as rfc2544's s_ran
+static bool s_ran; // probe runs once, not on every GOT_IP
 static ptp_probe_report_t s_report;
 static portMUX_TYPE s_report_lock = portMUX_INITIALIZER_UNLOCKED;
 static ptp_probe_update_cb_t s_update;

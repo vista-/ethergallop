@@ -19,7 +19,7 @@ extern "C" {
  * own onboard hardware TCP/IP stack -- its raw frames still go
  * through esp_eth -> esp_netif -> lwIP exactly like the P4's
  * internal EMAC, which is what keeps every L2TAP-based component
- * (lldp, rfc2544) and raw-socket component (connect's RA/DHCPv6,
+ * (lldp) and raw-socket component (connect's RA/DHCPv6,
  * netdiag's PMTUD) portable across both targets unchanged.
  *
  * Performs esp_netif_init()/esp_event_loop_create_default(),

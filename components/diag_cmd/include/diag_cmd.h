@@ -12,7 +12,7 @@ typedef void (*diag_cmd_fn_t)(void *ctx);
 
 /**
  * Registers a named, on-demand diagnostic action. Each of this
- * project's diagnostic components (rfc2544, ptp_probe, netdiag)
+ * project's diagnostic components (ptp_probe, netdiag)
  * calls this once from its own _start(), to expose a manual re-run
  * trigger on top of whichever auto-run-on-link/IP-event behavior it
  * already has -- see diag_cmd_run()'s doc comment below.
