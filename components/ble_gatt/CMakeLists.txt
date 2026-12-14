@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "ble_gatt.c"
     INCLUDE_DIRS "include"
-    REQUIRES bt connect netdiag lldp diag_cmd capture ptp_probe espressif__cjson nvs_flash board_profile
+    REQUIRES bt ble_ota connect netdiag lldp diag_cmd capture ptp_probe espressif__cjson nvs_flash board_profile
 )
 
 execute_process(COMMAND ${CMAKE_COMMAND} -E env GIT_CONFIG_GLOBAL= git rev-parse --short=7 HEAD

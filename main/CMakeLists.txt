@@ -5,7 +5,7 @@ if(target STREQUAL "esp32p4")
 elseif(target STREQUAL "esp32s3")
     set(board_eth_src "board_eth_init_esp32s3_w5500.c")
     set(board_eth_requires "espressif__w5500")
-    set(ble_requires "ble_gatt")
+    set(ble_requires "ble_gatt;app_update")
     set(capture_requires "capture")
 else()
     message(FATAL_ERROR "netdbg: no board_eth_init implementation for this target -- "

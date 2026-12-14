@@ -6,6 +6,7 @@
 #include "esp_mac.h"
 #include "board_profile.h"
 #include "ble_gatt.h"
+#include "ble_ota.h"
 #include "capture.h"
 #include "connect.h"
 #include "diag_cmd.h"
@@ -16,7 +17,6 @@
 #include "cJSON.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
-#include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -29,7 +29,6 @@
 #include "nimble/nimble_port_freertos.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
-#include "store/config/ble_store_config.h"
 #include "os/os_mbuf.h"
 
 #define REPORT_JSON_MAX 24576
@@ -91,6 +90,7 @@ typedef struct {
 } ble_event_t;
 
 static QueueHandle_t s_event_queue;
+static SemaphoreHandle_t s_advertising_ready;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_authenticated_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -1592,6 +1592,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             return 0;
         case BLE_GAP_EVENT_DISCONNECT:
         {
+            ble_ota_on_disconnect(event->disconnect.conn.conn_handle);
             bool previous_subscribed;
             uint16_t active_conn_after;
             bool cleared_active;
@@ -1635,6 +1636,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         }
         case BLE_GAP_EVENT_SUBSCRIBE:
         {
+            ble_ota_on_subscribe(event->subscribe.conn_handle,
+                                 event->subscribe.attr_handle,
+                                 event->subscribe.cur_notify);
             bool capture_characteristic =
                 event->subscribe.attr_handle == s_capture_stream_value_handle;
             bool report_characteristic = event->subscribe.attr_handle == s_report_value_handle;
@@ -1806,6 +1810,7 @@ static void advertise(void)
     params.disc_mode = BLE_GAP_DISC_MODE_GEN;
     rc = ble_gap_adv_start(addr_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
     if (rc != 0) ESP_LOGE(TAG, "Could not start BLE advertising: %d", rc);
+    else if (s_advertising_ready) xSemaphoreGive(s_advertising_ready);
 }
 
 static void start_advertising(void)
@@ -1816,7 +1821,9 @@ static void start_advertising(void)
 static void on_host_reset(int reason)
 {
     ESP_LOGE(TAG, "NimBLE host reset: %d", reason);
+    uint16_t old_conn;
     portENTER_CRITICAL(&s_ble_state_mux);
+    old_conn = s_conn_handle;
     s_connection_generation++;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     s_subscribed = false;
@@ -1826,6 +1833,7 @@ static void on_host_reset(int reason)
     s_capture_subscribed = false;
     s_capture_subscription_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     portEXIT_CRITICAL(&s_ble_state_mux);
+    if (old_conn != BLE_HS_CONN_HANDLE_NONE) ble_ota_on_disconnect(old_conn);
     capture_transport_set_ready(false, 0);
     capture_stop_session();
 }
@@ -1877,6 +1885,12 @@ esp_err_t ble_gatt_start(void)
 
     s_event_queue = xQueueCreate(16, sizeof(ble_event_t));
     if (!s_event_queue) return ESP_ERR_NO_MEM;
+    s_advertising_ready = xSemaphoreCreateBinary();
+    if (!s_advertising_ready) {
+        vQueueDelete(s_event_queue);
+        s_event_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     s_report_mutex = xSemaphoreCreateMutex();
     if (!s_report_mutex) {
         vQueueDelete(s_event_queue);
@@ -1885,6 +1899,8 @@ esp_err_t ble_gatt_start(void)
     }
     ble_svc_gap_init();
     ble_svc_gatt_init();
+    err = ble_ota_init();
+    if (err != ESP_OK) return err;
     int appearance_rc = ble_svc_gap_device_appearance_set(0x0500);
     if (appearance_rc != 0) return ESP_FAIL;
     err = load_identity();
@@ -1893,6 +1909,8 @@ esp_err_t ble_gatt_start(void)
     int rc = ble_svc_gap_device_name_set(s_device_name);
     if (rc == 0) rc = ble_gatts_count_cfg(s_services);
     if (rc == 0) rc = ble_gatts_add_svcs(s_services);
+    if (rc == 0) rc = ble_gatts_count_cfg(ble_ota_gatt_service());
+    if (rc == 0) rc = ble_gatts_add_svcs(ble_ota_gatt_service());
     if (rc != 0) return ESP_FAIL;
 
     ble_hs_cfg.reset_cb = on_host_reset;
@@ -1935,4 +1953,11 @@ esp_err_t ble_gatt_start(void)
 
     nimble_port_freertos_init(host_task);
     return ESP_OK;
+}
+
+esp_err_t ble_gatt_wait_ready(uint32_t timeout_ms)
+{
+    if (!s_advertising_ready) return ESP_ERR_INVALID_STATE;
+    return xSemaphoreTake(s_advertising_ready, pdMS_TO_TICKS(timeout_ms)) == pdTRUE ?
+           ESP_OK : ESP_ERR_TIMEOUT;
 }
