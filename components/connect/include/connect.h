@@ -20,6 +20,7 @@ typedef enum {
     CONNECT_EVENT_IP_LOST,   // IPv4 lease cleared while physical link remains up
     CONNECT_EVENT_GOT_IP6,   // IPv6 global address configured
     CONNECT_EVENT_IP6_LOST,  // IPv6 global address removed or link lost
+    CONNECT_EVENT_IPV6_CHANGED, // IPv6 link-local address or RA/DNS details changed
 } connect_event_t;
 
 typedef void (*connect_event_cb_t)(connect_event_t event, void *ctx);
@@ -140,11 +141,11 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle);
  */
 esp_err_t connect_set_link(bool enabled);
 
-/** Clear the current IPv4 lease and restart DHCP while Ethernet remains enabled.
- * The lease is reacquired asynchronously. Returns ESP_ERR_INVALID_STATE while
+/** Clear the IPv4 lease and IPv6 SLAAC addresses, then restart acquisition.
+ * Ethernet and IPv6 link-local stay up. Returns ESP_ERR_INVALID_STATE while
  * another connectivity operation is pending.
  */
-esp_err_t connect_flush_dhcp(void);
+esp_err_t connect_flush_addresses(void);
 
 /** Blocks until a DHCPv4 lease is obtained, or times out. Optional --
  *  most consumers should prefer connect_register_event_cb() instead,

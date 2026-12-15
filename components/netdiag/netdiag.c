@@ -73,7 +73,7 @@ static void netdiag_log_report(const netdiag_report_t *r)
     }
     if (r->pmtud.ran) {
         if (r->pmtud.ok) {
-            ESP_LOGI(TAG, "  pmtud to 1.1.1.1: path MTU=%u bytes (IPv4 packet)", r->pmtud.pmtu);
+            ESP_LOGI(TAG, "  pmtud to 1.1.1.1: path MTU=%u bytes", r->pmtud.pmtu);
         } else {
             ESP_LOGW(TAG, "  pmtud to 1.1.1.1: FAILED (error %d)", r->pmtud.error);
         }

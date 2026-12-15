@@ -16,6 +16,7 @@
 #include "ptp_probe.h"
 #include "cJSON.h"
 #include "esp_log.h"
+#include "ethergallop_version.h"
 #include "nvs_flash.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -588,16 +589,21 @@ static esp_err_t serialize_report(void)
         return ESP_ERR_NO_MEM;
     }
 
-    char firmware_version[48];
-    snprintf(firmware_version, sizeof(firmware_version), "v0.0.0-%s", ETHERGALLOP_GIT_SHORT_ID);
+    // Ethernet link-local uses a 64-bit interface ID, and lwIP SLAAC accepts only /64.
+    bool ipv6_configured = link_up && ipv6_detail.global_valid;
+    bool ipv6_link_local = link_up && ipv6_detail.link_local_valid;
     bool ok = add_string(data, "deviceName", s_device_name) &&
               add_string(data, "boardVersion", ETHERGALLOP_BOARD_VERSION) &&
-              add_string(data, "firmwareVersion", firmware_version) &&
+              add_string(data, "firmwareVersion", ETHERGALLOP_FIRMWARE_VERSION) &&
               add_bool(connection, "linkUp", link_up) &&
               add_bool(ipv4, "configured", link_up && have_ip) &&
-              add_bool(ipv6, "configured", link_up && ipv6_detail.global_valid) &&
+              add_bool(ipv6, "configured", ipv6_configured) &&
               add_string(ipv6, "address", ipv6_detail.global_addr) &&
+              (ipv6_configured ? add_number(ipv6, "prefixLength", 64) :
+                                 cJSON_AddNullToObject(ipv6, "prefixLength") != NULL) &&
               add_string(ipv6, "linkLocalAddress", ipv6_detail.link_local_addr) &&
+              (ipv6_link_local ? add_number(ipv6, "linkLocalPrefixLength", 64) :
+                                 cJSON_AddNullToObject(ipv6, "linkLocalPrefixLength") != NULL) &&
               add_bool(ipv6, "raSeen", ipv6_detail.ra_seen) &&
               add_string(ipv6, "router", ipv6_detail.ra_router) &&
               add_number(ipv6, "routerLifetimeS", ipv6_detail.ra_router_lifetime_s) &&
@@ -885,7 +891,7 @@ static int command_access(uint16_t conn_handle, uint16_t attr_handle,
 
     esp_err_t err;
     if (strcmp(command, "dhcp_flush") == 0) {
-        err = connect_flush_dhcp();
+        err = connect_flush_addresses();
     } else if (strcmp(command, "link_set 0") == 0) {
         err = connect_set_link(false);
     } else if (strcmp(command, "link_set 1") == 0) {
@@ -1159,6 +1165,13 @@ static int capture_notify_fragment(uint16_t conn_handle, uint32_t generation,
     return ble_gatts_notify_custom(conn_handle, s_capture_stream_value_handle, om);
 }
 
+static void capture_delay_ms(uint32_t ms)
+{
+    // At 100 Hz, sub-10 ms waits round down and leave the task runnable.
+    TickType_t ticks = pdMS_TO_TICKS(ms);
+    vTaskDelay(ticks ? ticks : 1);
+}
+
 static void capture_stream_task(void *arg)
 {
     (void)arg;
@@ -1180,21 +1193,21 @@ static void capture_stream_task(void *arg)
                 have_pending = false;
             }
             have_pending = false;
-            vTaskDelay(pdMS_TO_TICKS(50));
+            capture_delay_ms(50);
             continue;
         }
 
         uint32_t session = 0;
         if (!have_pending) {
             if (!capture_dequeue(&pending_record, &session)) {
-                vTaskDelay(pdMS_TO_TICKS(5));
+                capture_delay_ms(5);
                 continue;
             }
             pending_session = session;
             have_pending = true;
         }
         if (!have_pending) {
-            vTaskDelay(pdMS_TO_TICKS(5));
+            capture_delay_ms(5);
             continue;
         }
         session = pending_session;
@@ -1217,7 +1230,7 @@ static void capture_stream_task(void *arg)
             } else if (!capture_dequeue(&record, &record_session)) {
                 TickType_t now = xTaskGetTickCount();
                 if (record_count && now - collect_started < pdMS_TO_TICKS(CAPTURE_COLLECTION_MS)) {
-                    vTaskDelay(pdMS_TO_TICKS(1));
+                    capture_delay_ms(1);
                     continue;
                 }
                 break;
@@ -1289,7 +1302,7 @@ static void capture_stream_task(void *arg)
                     break;
                 }
                 retries++;
-                vTaskDelay(pdMS_TO_TICKS(5));
+                capture_delay_ms(5);
             }
             if (success) {
                 offset = (uint16_t)(offset + fragment_len);
@@ -1297,7 +1310,13 @@ static void capture_stream_task(void *arg)
             }
         }
         capture_account_batch(session, record_count, success);
-        vTaskDelay(pdMS_TO_TICKS(success ? 1 : 10));
+        if (success) {
+            // Successful fragments already blocked for a tick each.
+            TickType_t delay = pdMS_TO_TICKS(1);
+            if (delay) vTaskDelay(delay);
+        } else {
+            capture_delay_ms(10);
+        }
     }
 }
 
@@ -1448,6 +1467,7 @@ static void on_connect_event(connect_event_t event, void *ctx)
         case CONNECT_EVENT_IP_LOST: queued.type = BLE_EVENT_IP_LOST; break;
         case CONNECT_EVENT_GOT_IP: queued.type = BLE_EVENT_GOT_IP; break;
         case CONNECT_EVENT_GOT_IP6:
+        case CONNECT_EVENT_IPV6_CHANGED:
         case CONNECT_EVENT_IP6_LOST: queued.type = BLE_EVENT_REFRESH; break;
         default: return;
     }
@@ -1856,6 +1876,7 @@ static void host_task(void *arg)
 esp_err_t ble_gatt_start(void)
 {
     esp_log_level_set(TAG, ESP_LOG_INFO);
+    esp_log_level_set("NimBLE", ESP_LOG_WARN);
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) return err;
     err = nimble_port_init();

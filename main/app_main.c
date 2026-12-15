@@ -6,6 +6,7 @@
 #include "route_probe.h"
 #include "diag_console.h"
 #include "esp_log.h"
+#include "ethergallop_version.h"
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "ble_gatt.h"
 #include "esp_partition.h"
@@ -45,6 +46,7 @@ static uint32_t startup_time_left_ms(void)
 
 void app_main(void)
 {
+    ESP_LOGI("main", "***** Starting EtherGallop version %s *****", ETHERGALLOP_FIRMWARE_VERSION);
 #if CONFIG_IDF_TARGET_ESP32S3
     s_startup_started_us = esp_timer_get_time();
     const esp_partition_t *running = esp_ota_get_running_partition();
