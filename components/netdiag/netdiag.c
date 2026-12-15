@@ -22,11 +22,15 @@ volatile bool s_link_up = false;
 
 // Last completed pass, exposed via netdiag_get_report(). Written only
 // by netdiag_task, including when captive detection stops a pass early.
-static netdiag_report_t s_report;
+static netdiag_report_t s_report = {
+    .ipv4_state = NETDIAG_FAMILY_NOT_APPLICABLE,
+    .ipv6_state = NETDIAG_FAMILY_NOT_APPLICABLE,
+};
 static bool s_has_report;
 static portMUX_TYPE s_report_mux = portMUX_INITIALIZER_UNLOCKED;
 static netdiag_report_cb_t s_report_cb;
 static void *s_report_cb_ctx;
+static uint32_t s_ipv4_generation;
 static uint32_t s_ipv6_generation;
 
 static void log_ping(const char *label, const netdiag_ping_result_t *r)
@@ -65,8 +69,7 @@ static void netdiag_log_report(const netdiag_report_t *r)
                  r->stun.rtt_min_ms, r->stun.rtt_avg_ms, r->stun.rtt_max_ms, r->stun.jitter_ms);
     }
     if (r->ext_ip.ran) {
-        ESP_LOGI(TAG, "  ext ip: v4=%s v6=%s", r->ext_ip.ipv4_ok ? r->ext_ip.ipv4 : "(failed)",
-                 r->ext_ip.ipv6_ok ? r->ext_ip.ipv6 : "(failed)");
+        ESP_LOGI(TAG, "  ext IPv4: %s", r->ext_ip.ipv4_ok ? r->ext_ip.ipv4 : "(failed)");
     }
     if (r->pmtud.ran) {
         if (r->pmtud.ok) {
@@ -116,14 +119,26 @@ esp_err_t netdiag_register_report_cb(netdiag_report_cb_t cb, void *ctx)
     return ESP_OK;
 }
 
-static void publish_ipv6_report(const netdiag_report_t *report, uint32_t generation)
+static void publish_ipv6_report(netdiag_report_t *report, uint32_t ipv4_generation,
+                                uint32_t ipv6_generation)
 {
     netdiag_report_cb_t cb;
     void *ctx;
     portENTER_CRITICAL(&s_report_mux);
-    if (generation != s_ipv6_generation) {
+    if (ipv6_generation != s_ipv6_generation) {
         portEXIT_CRITICAL(&s_report_mux);
         return;
+    }
+    if (ipv4_generation != s_ipv4_generation) {
+        report->ipv4_state = s_report.ipv4_state;
+        report->captive_portal = s_report.captive_portal;
+        report->ping_gw = s_report.ping_gw;
+        report->ping_1111 = s_report.ping_1111;
+        report->ping_google = s_report.ping_google;
+        report->tcp_google_80 = s_report.tcp_google_80;
+        report->stun = s_report.stun;
+        report->ext_ip = s_report.ext_ip;
+        report->pmtud = s_report.pmtud;
     }
     s_report = *report;
     s_has_report = true;
@@ -133,18 +148,24 @@ static void publish_ipv6_report(const netdiag_report_t *report, uint32_t generat
     if (cb) cb(ctx);
 }
 
-static void publish_v4_report(netdiag_report_t *report, uint32_t generation)
+static void publish_v4_report(netdiag_report_t *report, uint32_t ipv4_generation,
+                              uint32_t ipv6_generation)
 {
     netdiag_report_cb_t cb;
     void *ctx;
     portENTER_CRITICAL(&s_report_mux);
-    if (generation != s_ipv6_generation) {
+    if (ipv4_generation != s_ipv4_generation) {
+        portEXIT_CRITICAL(&s_report_mux);
+        return;
+    }
+    if (ipv6_generation != s_ipv6_generation) {
         memset(&report->ping_gw_v6, 0, sizeof(report->ping_gw_v6));
         memset(&report->ping_1111_v6, 0, sizeof(report->ping_1111_v6));
         memset(&report->ping_google_v6, 0, sizeof(report->ping_google_v6));
         memset(&report->tcp_google_80_v6, 0, sizeof(report->tcp_google_80_v6));
         memset(&report->ext_ip_v6, 0, sizeof(report->ext_ip_v6));
         memset(&report->pmtud_v6, 0, sizeof(report->pmtud_v6));
+        report->ipv6_state = NETDIAG_FAMILY_NOT_APPLICABLE;
     }
     s_report = *report;
     s_has_report = true;
@@ -152,6 +173,36 @@ static void publish_v4_report(netdiag_report_t *report, uint32_t generation)
     ctx = s_report_cb_ctx;
     portEXIT_CRITICAL(&s_report_mux);
     if (cb) cb(ctx);
+}
+
+static bool netdiag_has_ipv4(void)
+{
+    bool link_up = false;
+    bool have_ip = false;
+    connect_copy_report_state(&link_up, &have_ip, NULL);
+    if (!link_up || !have_ip) return false;
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
+    esp_netif_ip_info_t ip_info;
+    return netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0;
+}
+
+static bool netdiag_has_global_ipv6(void)
+{
+    connect_ipv6_detail_t detail = {0};
+    connect_copy_ipv6_detail(&detail);
+    return detail.global_valid;
+}
+
+static void clear_ipv4_results(netdiag_report_t *report)
+{
+    report->captive_portal = NETDIAG_CAPTIVE_UNKNOWN;
+    memset(&report->ping_gw, 0, sizeof(report->ping_gw));
+    memset(&report->ping_1111, 0, sizeof(report->ping_1111));
+    memset(&report->ping_google, 0, sizeof(report->ping_google));
+    memset(&report->tcp_google_80, 0, sizeof(report->tcp_google_80));
+    memset(&report->stun, 0, sizeof(report->stun));
+    memset(&report->ext_ip, 0, sizeof(report->ext_ip));
+    memset(&report->pmtud, 0, sizeof(report->pmtud));
 }
 
 /* ============================================================
@@ -162,19 +213,32 @@ static void publish_v4_report(netdiag_report_t *report, uint32_t generation)
  * ============================================================ */
 static void netdiag_run_once(void)
 {
-    uint32_t generation;
+    uint32_t ipv4_generation;
+    uint32_t ipv6_generation;
     portENTER_CRITICAL(&s_report_mux);
-    generation = s_ipv6_generation;
+    ipv4_generation = s_ipv4_generation;
+    ipv6_generation = s_ipv6_generation;
     portEXIT_CRITICAL(&s_report_mux);
-    netdiag_report_t report = { .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000) };
-    netdiag_report_t previous;
-    if (netdiag_copy_report(&previous)) {
-        report.ping_gw_v6 = previous.ping_gw_v6;
-        report.ping_1111_v6 = previous.ping_1111_v6;
-        report.ping_google_v6 = previous.ping_google_v6;
-        report.tcp_google_80_v6 = previous.tcp_google_80_v6;
-        report.ext_ip_v6 = previous.ext_ip_v6;
-        report.pmtud_v6 = previous.pmtud_v6;
+    bool has_ipv4 = netdiag_has_ipv4();
+    bool has_ipv6 = netdiag_has_global_ipv6();
+    netdiag_report_t report = {0};
+    bool has_report = netdiag_copy_report(&report);
+    clear_ipv4_results(&report);
+    report.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    report.ipv4_state = has_ipv4 ? NETDIAG_FAMILY_PENDING : NETDIAG_FAMILY_NOT_APPLICABLE;
+    if (!has_ipv6 || !has_report || report.ipv6_state != NETDIAG_FAMILY_COMPLETE) {
+        memset(&report.ping_gw_v6, 0, sizeof(report.ping_gw_v6));
+        memset(&report.ping_1111_v6, 0, sizeof(report.ping_1111_v6));
+        memset(&report.ping_google_v6, 0, sizeof(report.ping_google_v6));
+        memset(&report.tcp_google_80_v6, 0, sizeof(report.tcp_google_80_v6));
+        memset(&report.ext_ip_v6, 0, sizeof(report.ext_ip_v6));
+        memset(&report.pmtud_v6, 0, sizeof(report.pmtud_v6));
+        report.ipv6_state = has_ipv6 ? NETDIAG_FAMILY_PENDING : NETDIAG_FAMILY_NOT_APPLICABLE;
+    }
+    publish_v4_report(&report, ipv4_generation, ipv6_generation);
+    if (!has_ipv4) {
+        ESP_LOGI(TAG, "No IPv4 address available -- skipping IPv4 diagnostics");
+        return;
     }
 
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
@@ -199,9 +263,11 @@ static void netdiag_run_once(void)
             memset(&report.tcp_google_80_v6, 0, sizeof(report.tcp_google_80_v6));
             memset(&report.ext_ip_v6, 0, sizeof(report.ext_ip_v6));
             memset(&report.pmtud_v6, 0, sizeof(report.pmtud_v6));
+            report.ipv6_state = NETDIAG_FAMILY_NOT_APPLICABLE;
         }
         ESP_LOGW(TAG, "Captive portal detected -- stopping diagnostic pass");
-        publish_v4_report(&report, generation);
+        report.ipv4_state = NETDIAG_FAMILY_COMPLETE;
+        publish_v4_report(&report, ipv4_generation, ipv6_generation);
         netdiag_log_report(&report);
         return;
     }
@@ -229,9 +295,11 @@ static void netdiag_run_once(void)
         memset(&report.tcp_google_80_v6, 0, sizeof(report.tcp_google_80_v6));
         memset(&report.ext_ip_v6, 0, sizeof(report.ext_ip_v6));
         memset(&report.pmtud_v6, 0, sizeof(report.pmtud_v6));
+        report.ipv6_state = NETDIAG_FAMILY_NOT_APPLICABLE;
     }
 
-    publish_v4_report(&report, generation);
+    report.ipv4_state = NETDIAG_FAMILY_COMPLETE;
+    publish_v4_report(&report, ipv4_generation, ipv6_generation);
     netdiag_log_report(&report);
 }
 
@@ -239,16 +307,28 @@ static void netdiag_clear_ipv6(void);
 
 static void netdiag_run_ipv6(void)
 {
-    uint32_t generation;
+    uint32_t ipv4_generation;
+    uint32_t ipv6_generation;
     portENTER_CRITICAL(&s_report_mux);
-    generation = s_ipv6_generation;
+    ipv4_generation = s_ipv4_generation;
+    ipv6_generation = s_ipv6_generation;
     portEXIT_CRITICAL(&s_report_mux);
     connect_ipv6_detail_t detail = {0};
     connect_copy_ipv6_detail(&detail);
     if (!detail.global_valid) { netdiag_clear_ipv6(); return; }
     netdiag_report_t report = {0};
-    (void)netdiag_copy_report(&report);
+    bool has_report = netdiag_copy_report(&report);
     report.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    if (!has_report)
+        report.ipv4_state = netdiag_has_ipv4() ? NETDIAG_FAMILY_PENDING : NETDIAG_FAMILY_NOT_APPLICABLE;
+    report.ipv6_state = NETDIAG_FAMILY_PENDING;
+    memset(&report.ping_gw_v6, 0, sizeof(report.ping_gw_v6));
+    memset(&report.ping_1111_v6, 0, sizeof(report.ping_1111_v6));
+    memset(&report.ping_google_v6, 0, sizeof(report.ping_google_v6));
+    memset(&report.tcp_google_80_v6, 0, sizeof(report.tcp_google_80_v6));
+    memset(&report.ext_ip_v6, 0, sizeof(report.ext_ip_v6));
+    memset(&report.pmtud_v6, 0, sizeof(report.pmtud_v6));
+    publish_ipv6_report(&report, ipv4_generation, ipv6_generation);
 
     if (detail.ra_router_valid && detail.ra_router[0])
         ping_host_ipv6_scoped(detail.ra_router, detail.ra_router_scope_id, &report.ping_gw_v6);
@@ -259,7 +339,8 @@ static void netdiag_run_ipv6(void)
     pmtud_discover_ipv6(&report.pmtud_v6);
     connect_copy_ipv6_detail(&detail);
     if (!detail.global_valid) { netdiag_clear_ipv6(); return; }
-    publish_ipv6_report(&report, generation);
+    report.ipv6_state = NETDIAG_FAMILY_COMPLETE;
+    publish_ipv6_report(&report, ipv4_generation, ipv6_generation);
     netdiag_log_report(&report);
 }
 
@@ -275,6 +356,21 @@ static void netdiag_clear_ipv6(void)
     memset(&s_report.tcp_google_80_v6, 0, sizeof(s_report.tcp_google_80_v6));
     memset(&s_report.ext_ip_v6, 0, sizeof(s_report.ext_ip_v6));
     memset(&s_report.pmtud_v6, 0, sizeof(s_report.pmtud_v6));
+    s_report.ipv6_state = NETDIAG_FAMILY_NOT_APPLICABLE;
+    cb = s_has_report ? s_report_cb : NULL;
+    ctx = s_report_cb_ctx;
+    portEXIT_CRITICAL(&s_report_mux);
+    if (cb) cb(ctx);
+}
+
+static void netdiag_clear_ipv4(void)
+{
+    netdiag_report_cb_t cb;
+    void *ctx;
+    portENTER_CRITICAL(&s_report_mux);
+    ++s_ipv4_generation;
+    clear_ipv4_results(&s_report);
+    s_report.ipv4_state = NETDIAG_FAMILY_NOT_APPLICABLE;
     cb = s_has_report ? s_report_cb : NULL;
     ctx = s_report_cb_ctx;
     portEXIT_CRITICAL(&s_report_mux);
@@ -310,11 +406,15 @@ static void connect_event_handler(connect_event_t event, void *ctx)
             netdiag_clear_ipv6();
             queue_trigger(TRIGGER_V6_LOST);
             break;
+        case CONNECT_EVENT_IP_LOST:
+            netdiag_clear_ipv4();
+            break;
         case CONNECT_EVENT_LINK_UP:
             s_link_up = true;
             break;
         case CONNECT_EVENT_LINK_DOWN:
             s_link_up = false;
+            netdiag_clear_ipv4();
             // Deliberately no action beyond the flag itself here --
             // ping/TCP sub-tests are already short/bounded and will
             // finish on their own. The STUN loop checks this flag

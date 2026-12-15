@@ -112,7 +112,6 @@ static char s_report_data[REPORT_JSON_MAX];
 static char s_previous_data[REPORT_JSON_MAX];
 static size_t s_report_len;
 static uint32_t s_revision;
-static bool s_have_netdiag;
 static portMUX_TYPE s_ptp_callback_mux = portMUX_INITIALIZER_UNLOCKED;
 static TickType_t s_ptp_last_update_tick;
 static ptp_probe_state_t s_ptp_last_state;
@@ -420,120 +419,85 @@ static const char *captive_status_name(netdiag_captive_status_t status)
     }
 }
 
-static bool add_netdiag(cJSON *parent, const netdiag_report_t *report,
-                        const connect_ipv6_detail_t *ipv6_detail)
+static const char *family_state_name(netdiag_family_state_t state)
+{
+    switch (state) {
+        case NETDIAG_FAMILY_COMPLETE: return "complete";
+        case NETDIAG_FAMILY_NOT_APPLICABLE: return "notApplicable";
+        case NETDIAG_FAMILY_PENDING:
+        default: return "pending";
+    }
+}
+
+static bool add_netdiag(cJSON *parent, const netdiag_report_t *report)
 {
     cJSON *object = cJSON_CreateObject();
-    if (!object) return false;
-    if (!add_number(object, "uptimeS", report->uptime_s) ||
-        !add_string(object, "captivePortal", captive_status_name(report->captive_portal)) ||
-        !add_ping(object, "pingGateway", &report->ping_gw) ||
-        !add_ping(object, "ping1111", &report->ping_1111) ||
-        !add_ping(object, "pingGoogle", &report->ping_google)) {
-        cJSON_Delete(object);
-        return false;
+    cJSON *ipv4 = cJSON_CreateObject();
+    cJSON *ipv6 = cJSON_CreateObject();
+    if (!object || !ipv4 || !ipv6) goto fail;
+    cJSON *tcp4 = cJSON_CreateObject(), *stun = cJSON_CreateObject();
+    cJSON *ext4 = cJSON_CreateObject(), *pmtud4 = cJSON_CreateObject();
+    cJSON *tcp6 = cJSON_CreateObject(), *ext6 = cJSON_CreateObject();
+    cJSON *pmtud6 = cJSON_CreateObject();
+    if (!tcp4 || !stun || !ext4 || !pmtud4 || !tcp6 || !ext6 || !pmtud6) {
+        cJSON_Delete(tcp4); cJSON_Delete(stun); cJSON_Delete(ext4); cJSON_Delete(pmtud4);
+        cJSON_Delete(tcp6); cJSON_Delete(ext6); cJSON_Delete(pmtud6);
+        goto fail;
     }
-
-    cJSON *tcp = cJSON_CreateObject();
-    cJSON *stun = cJSON_CreateObject();
-    cJSON *ext_ip = cJSON_CreateObject();
-    cJSON *pmtud = cJSON_CreateObject();
-    if (!tcp || !stun || !ext_ip || !pmtud) {
-        cJSON_Delete(tcp);
-        cJSON_Delete(stun);
-        cJSON_Delete(ext_ip);
-        cJSON_Delete(pmtud);
-        cJSON_Delete(object);
-        return false;
-    }
-    bool ok = add_bool(tcp, "ran", report->tcp_google_80.ran) &&
-              add_bool(tcp, "ok", report->tcp_google_80.ok) &&
-              add_number(tcp, "port", report->tcp_google_80.port) &&
-              add_number(tcp, "connectMs", report->tcp_google_80.connect_ms) &&
-              add_bool(stun, "ran", report->stun.ran) &&
-              add_number(stun, "sent", report->stun.sent) &&
-              add_number(stun, "received", report->stun.received) &&
-              add_number(stun, "outOfOrder", report->stun.out_of_order) &&
-              add_number(stun, "lossPct", report->stun.loss_pct) &&
-              add_number(stun, "outOfOrderPct", report->stun.ooo_pct) &&
-              add_number(stun, "rttMinMs", report->stun.rtt_min_ms) &&
-              add_number(stun, "rttAvgMs", report->stun.rtt_avg_ms) &&
-              add_number(stun, "rttMaxMs", report->stun.rtt_max_ms) &&
-              add_number(stun, "jitterMs", report->stun.jitter_ms) &&
-              add_bool(ext_ip, "ran", report->ext_ip.ran) &&
-              add_bool(ext_ip, "ipv4Ok", report->ext_ip.ipv4_ok) &&
-              add_bool(ext_ip, "ipv6Ok", report->ext_ip.ipv6_ok) &&
-              add_string(ext_ip, "ipv4", report->ext_ip.ipv4) &&
-              add_string(ext_ip, "ipv6", report->ext_ip.ipv6) &&
-              add_bool(pmtud, "ran", report->pmtud.ran) &&
-              add_bool(pmtud, "ok", report->pmtud.ok) &&
-              add_number(pmtud, "pmtu", report->pmtud.pmtu) &&
-              add_number(pmtud, "error", report->pmtud.error);
-    if (ok && cJSON_AddItemToObject(object, "tcpGoogle80", tcp)) tcp = NULL;
-    else ok = false;
-    if (ok && cJSON_AddItemToObject(object, "stun", stun)) stun = NULL;
-    else ok = false;
-    if (ok && cJSON_AddItemToObject(object, "externalIp", ext_ip)) ext_ip = NULL;
-    else ok = false;
-    if (ok && cJSON_AddItemToObject(object, "pmtud", pmtud)) pmtud = NULL;
-    else ok = false;
-    cJSON *ipv6 = ok ? cJSON_CreateObject() : NULL;
-    cJSON *tcp6 = ok ? cJSON_CreateObject() : NULL;
-    cJSON *ext6 = ok ? cJSON_CreateObject() : NULL;
-    cJSON *pmtud6 = ok ? cJSON_CreateObject() : NULL;
-    if (ok) {
-        ok = ipv6 && tcp6 && ext6 && pmtud6 &&
-             add_bool(ipv6, "configured", ipv6_detail->global_valid) &&
-             add_string(ipv6, "address", ipv6_detail->global_addr) &&
-             add_string(ipv6, "linkLocalAddress", ipv6_detail->link_local_addr) &&
-             add_bool(ipv6, "raSeen", ipv6_detail->ra_seen) &&
-             add_string(ipv6, "router", ipv6_detail->ra_router) &&
-             add_number(ipv6, "routerLifetimeS", ipv6_detail->ra_router_lifetime_s) &&
-             add_bool(ipv6, "raManaged", ipv6_detail->ra_managed) &&
-             add_bool(ipv6, "raOther", ipv6_detail->ra_other) &&
-             add_bool(ipv6, "dhcp6Enabled", ipv6_detail->dhcp6_enabled) &&
-             add_string(ipv6, "dnsMain", ipv6_detail->dns_main) &&
-             add_string(ipv6, "dnsBackup", ipv6_detail->dns_backup) &&
-             add_ping(ipv6, "pingGateway", &report->ping_gw_v6) &&
-             add_ping(ipv6, "ping1111", &report->ping_1111_v6) &&
-             add_ping(ipv6, "pingGoogle", &report->ping_google_v6) &&
-             add_bool(tcp6, "ran", report->tcp_google_80_v6.ran) &&
-             add_bool(tcp6, "ok", report->tcp_google_80_v6.ok) &&
-             add_number(tcp6, "port", report->tcp_google_80_v6.port) &&
-             add_number(tcp6, "connectMs", report->tcp_google_80_v6.connect_ms) &&
-             add_bool(ext6, "ran", report->ext_ip_v6.ran) &&
-             add_bool(ext6, "ok", report->ext_ip_v6.ipv6_ok) &&
-             add_string(ext6, "address", report->ext_ip_v6.ipv6) &&
-             add_bool(pmtud6, "ran", report->pmtud_v6.ran) &&
-             add_bool(pmtud6, "ok", report->pmtud_v6.ok) &&
-             add_number(pmtud6, "pmtu", report->pmtud_v6.pmtu) &&
-             add_number(pmtud6, "error", report->pmtud_v6.error);
-        if (ok && cJSON_AddItemToObject(ipv6, "tcpGoogle80", tcp6)) tcp6 = NULL;
-        else ok = false;
-        if (ok && cJSON_AddItemToObject(ipv6, "externalIp", ext6)) ext6 = NULL;
-        else ok = false;
-        if (ok && cJSON_AddItemToObject(ipv6, "pmtud", pmtud6)) pmtud6 = NULL;
-        else ok = false;
-        if (ok && cJSON_AddItemToObject(object, "ipv6", ipv6)) ipv6 = NULL;
-        else ok = false;
-    }
-    cJSON_Delete(ipv6);
-    cJSON_Delete(tcp6);
-    cJSON_Delete(ext6);
-    cJSON_Delete(pmtud6);
-    if (!ok) {
-        cJSON_Delete(tcp);
-        cJSON_Delete(stun);
-        cJSON_Delete(ext_ip);
-        cJSON_Delete(pmtud);
-        cJSON_Delete(object);
-        return false;
-    }
-    if (!cJSON_AddItemToObject(parent, "netdiag", object)) {
-        cJSON_Delete(object);
-        return false;
-    }
-    return true;
+    bool ok = add_number(object, "uptimeS", report->uptime_s) &&
+        add_string(ipv4, "state", family_state_name(report->ipv4_state)) &&
+        add_string(ipv4, "captivePortal", captive_status_name(report->captive_portal)) &&
+        add_ping(ipv4, "pingGateway", &report->ping_gw) &&
+        add_ping(ipv4, "ping1111", &report->ping_1111) &&
+        add_ping(ipv4, "pingGoogle", &report->ping_google) &&
+        add_bool(tcp4, "ran", report->tcp_google_80.ran) &&
+        add_bool(tcp4, "ok", report->tcp_google_80.ok) &&
+        add_number(tcp4, "port", report->tcp_google_80.port) &&
+        add_number(tcp4, "connectMs", report->tcp_google_80.connect_ms) &&
+        add_bool(stun, "ran", report->stun.ran) &&
+        add_number(stun, "sent", report->stun.sent) &&
+        add_number(stun, "received", report->stun.received) &&
+        add_number(stun, "outOfOrder", report->stun.out_of_order) &&
+        add_number(stun, "lossPct", report->stun.loss_pct) &&
+        add_number(stun, "outOfOrderPct", report->stun.ooo_pct) &&
+        add_number(stun, "rttMinMs", report->stun.rtt_min_ms) &&
+        add_number(stun, "rttAvgMs", report->stun.rtt_avg_ms) &&
+        add_number(stun, "rttMaxMs", report->stun.rtt_max_ms) &&
+        add_number(stun, "jitterMs", report->stun.jitter_ms) &&
+        add_bool(ext4, "ran", report->ext_ip.ran) &&
+        add_bool(ext4, "ok", report->ext_ip.ipv4_ok) &&
+        add_string(ext4, "address", report->ext_ip.ipv4) &&
+        add_bool(pmtud4, "ran", report->pmtud.ran) && add_bool(pmtud4, "ok", report->pmtud.ok) &&
+        add_number(pmtud4, "pmtu", report->pmtud.pmtu) && add_number(pmtud4, "error", report->pmtud.error) &&
+        add_string(ipv6, "state", family_state_name(report->ipv6_state)) &&
+        add_ping(ipv6, "pingGateway", &report->ping_gw_v6) &&
+        add_ping(ipv6, "ping1111", &report->ping_1111_v6) &&
+        add_ping(ipv6, "pingGoogle", &report->ping_google_v6) &&
+        add_bool(tcp6, "ran", report->tcp_google_80_v6.ran) &&
+        add_bool(tcp6, "ok", report->tcp_google_80_v6.ok) &&
+        add_number(tcp6, "port", report->tcp_google_80_v6.port) &&
+        add_number(tcp6, "connectMs", report->tcp_google_80_v6.connect_ms) &&
+        add_bool(ext6, "ran", report->ext_ip_v6.ran) &&
+        add_bool(ext6, "ok", report->ext_ip_v6.ipv6_ok) &&
+        add_string(ext6, "address", report->ext_ip_v6.ipv6) &&
+        add_bool(pmtud6, "ran", report->pmtud_v6.ran) && add_bool(pmtud6, "ok", report->pmtud_v6.ok) &&
+        add_number(pmtud6, "pmtu", report->pmtud_v6.pmtu) && add_number(pmtud6, "error", report->pmtud_v6.error);
+    if (ok && cJSON_AddItemToObject(ipv4, "tcpGoogle80", tcp4)) tcp4 = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(ipv4, "stun", stun)) stun = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(ipv4, "externalIp", ext4)) ext4 = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(ipv4, "pmtud", pmtud4)) pmtud4 = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(ipv6, "tcpGoogle80", tcp6)) tcp6 = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(ipv6, "externalIp", ext6)) ext6 = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(ipv6, "pmtud", pmtud6)) pmtud6 = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(object, "ipv4", ipv4)) ipv4 = NULL; else ok = false;
+    if (ok && cJSON_AddItemToObject(object, "ipv6", ipv6)) ipv6 = NULL; else ok = false;
+    cJSON_Delete(tcp4); cJSON_Delete(stun); cJSON_Delete(ext4); cJSON_Delete(pmtud4);
+    cJSON_Delete(tcp6); cJSON_Delete(ext6); cJSON_Delete(pmtud6);
+    if (!ok) goto fail;
+    if (cJSON_AddItemToObject(parent, "netdiag", object)) return true;
+fail:
+    cJSON_Delete(object); cJSON_Delete(ipv4); cJSON_Delete(ipv6);
+    return false;
 }
 
 static bool add_lldp(cJSON *parent, const lldp_neighbor_t *neighbor)
@@ -615,23 +579,45 @@ static esp_err_t serialize_report(void)
     lldp_copy_neighbor(&neighbor);
 
     cJSON *data = cJSON_CreateObject();
+    cJSON *connection = cJSON_CreateObject();
+    cJSON *ipv4 = cJSON_CreateObject();
+    cJSON *ipv6 = cJSON_CreateObject();
     cJSON *root = NULL;
-    if (!data) return ESP_ERR_NO_MEM;
+    if (!data || !connection || !ipv4 || !ipv6) {
+        cJSON_Delete(data); cJSON_Delete(connection); cJSON_Delete(ipv4); cJSON_Delete(ipv6);
+        return ESP_ERR_NO_MEM;
+    }
 
     char firmware_version[48];
     snprintf(firmware_version, sizeof(firmware_version), "v0.0.0-%s", ETHERGALLOP_GIT_SHORT_ID);
     bool ok = add_string(data, "deviceName", s_device_name) &&
               add_string(data, "boardVersion", ETHERGALLOP_BOARD_VERSION) &&
               add_string(data, "firmwareVersion", firmware_version) &&
-              add_bool(data, "linkUp", link_up) &&
-              add_bool(data, "ipv4Configured", link_up && have_ip) &&
-              add_bool(data, "ipv6Configured", link_up && ipv6_detail.global_valid);
+              add_bool(connection, "linkUp", link_up) &&
+              add_bool(ipv4, "configured", link_up && have_ip) &&
+              add_bool(ipv6, "configured", link_up && ipv6_detail.global_valid) &&
+              add_string(ipv6, "address", ipv6_detail.global_addr) &&
+              add_string(ipv6, "linkLocalAddress", ipv6_detail.link_local_addr) &&
+              add_bool(ipv6, "raSeen", ipv6_detail.ra_seen) &&
+              add_string(ipv6, "router", ipv6_detail.ra_router) &&
+              add_number(ipv6, "routerLifetimeS", ipv6_detail.ra_router_lifetime_s) &&
+              add_bool(ipv6, "raManaged", ipv6_detail.ra_managed) &&
+              add_bool(ipv6, "raOther", ipv6_detail.ra_other) &&
+              add_bool(ipv6, "dhcp6Enabled", ipv6_detail.dhcp6_enabled) &&
+              add_string(ipv6, "dnsMain", ipv6_detail.dns_main) &&
+              add_string(ipv6, "dnsBackup", ipv6_detail.dns_backup);
     if (ok) {
-        if (link_up && have_ip && dhcp.valid) ok = add_dhcp(data, &dhcp);
-        else ok = cJSON_AddNullToObject(data, "dhcp") != NULL;
+        if (link_up && have_ip && dhcp.valid) ok = add_dhcp(ipv4, &dhcp);
+        else ok = cJSON_AddNullToObject(ipv4, "dhcp") != NULL;
     }
+    if (ok && cJSON_AddItemToObject(connection, "ipv4", ipv4)) ipv4 = NULL;
+    else ok = false;
+    if (ok && cJSON_AddItemToObject(connection, "ipv6", ipv6)) ipv6 = NULL;
+    else ok = false;
+    if (ok && cJSON_AddItemToObject(data, "connection", connection)) connection = NULL;
+    else ok = false;
     if (ok) {
-        if (link_up && s_have_netdiag && has_report) ok = add_netdiag(data, &netdiag, &ipv6_detail);
+        if (link_up && has_report) ok = add_netdiag(data, &netdiag);
         else ok = cJSON_AddNullToObject(data, "netdiag") != NULL;
     }
     if (ok) {
@@ -647,10 +633,11 @@ static esp_err_t serialize_report(void)
         else ok = cJSON_AddNullToObject(data, "ptp") != NULL;
     }
     if (!ok || !cJSON_PrintPreallocated(data, s_report_data, sizeof(s_report_data), false)) {
-        cJSON_Delete(data);
+        cJSON_Delete(data); cJSON_Delete(connection); cJSON_Delete(ipv4); cJSON_Delete(ipv6);
         ESP_LOGE(TAG, "Could not encode BLE report JSON");
         return ESP_ERR_NO_MEM;
     }
+    cJSON_Delete(connection); cJSON_Delete(ipv4); cJSON_Delete(ipv6);
 
     uint32_t next_revision = s_revision;
     bool changed = strcmp(s_report_data, s_previous_data) != 0;
@@ -659,7 +646,7 @@ static esp_err_t serialize_report(void)
         if (next_revision == 0) next_revision = 1;
     }
     root = cJSON_CreateObject();
-    if (!root || !add_number(root, "version", 1) ||
+    if (!root || !add_number(root, "version", 2) ||
         !add_number(root, "revision", next_revision) ||
         !cJSON_AddItemToObject(root, "data", data)) {
         cJSON_Delete(root);
@@ -1412,19 +1399,10 @@ static void report_task(void *arg)
         }
         switch (event.type) {
             case BLE_EVENT_LINK_UP:
-                s_have_netdiag = false;
-                break;
             case BLE_EVENT_LINK_DOWN:
-                s_have_netdiag = false;
-                break;
             case BLE_EVENT_IP_LOST:
-                s_have_netdiag = false;
-                break;
             case BLE_EVENT_GOT_IP:
-                break;
             case BLE_EVENT_NETDIAG:
-                s_have_netdiag = true;
-                break;
             case BLE_EVENT_LLDP:
                 break;
             case BLE_EVENT_ROUTE_PROBE:

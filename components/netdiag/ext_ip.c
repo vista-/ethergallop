@@ -14,7 +14,6 @@ static const char *TAG = "netdiag/ext_ip";
 
 #define MAX_HTTP_OUTPUT_BUFFER 256
 #define EXTERNAL_API_IPV4 "http://4.ident.me"
-#define EXTERNAL_API_IPV6 "http://6.ident.me"
 
 typedef struct {
     char *buffer;
@@ -88,14 +87,12 @@ int http_get(const char* host, int port, void* buffer, size_t buffer_size, size_
 
 void get_ext_ip(netdiag_ext_ip_result_t *out) {
     char ipv4_address[256];
-    char ipv6_address[256];
 
     memset(ipv4_address, 0, MAX_HTTP_OUTPUT_BUFFER);
-    memset(ipv6_address, 0, MAX_HTTP_OUTPUT_BUFFER);
 
     int status = 0;
     size_t len = 0;
-    bool ipv4_ok, ipv6_ok;
+    bool ipv4_ok;
 
     status = http_get(EXTERNAL_API_IPV4, 80, (void*)ipv4_address, sizeof(ipv4_address), &len);
     ipv4_ok = (status == ESP_OK);
@@ -104,20 +101,11 @@ void get_ext_ip(netdiag_ext_ip_result_t *out) {
     } else {
         ESP_LOGW(TAG, "error getting IPv4 address: %s", esp_err_to_name(status));
     }
-    status = http_get(EXTERNAL_API_IPV6, 80, (void*)ipv6_address, sizeof(ipv6_address), &len);
-    ipv6_ok = (status == ESP_OK);
-    if (ipv6_ok) {
-        ESP_LOGI(TAG, "External IPv6 address: %s", ipv6_address);
-    } else {
-        ESP_LOGW(TAG, "error getting IPv6 address: %s", esp_err_to_name(status));
-    }
-
     if (out) {
-        *out = (netdiag_ext_ip_result_t){ .ran = true, .ipv4_ok = ipv4_ok, .ipv6_ok = ipv6_ok };
+        *out = (netdiag_ext_ip_result_t){ .ran = true, .ipv4_ok = ipv4_ok };
         // report buffers are fixed-size for BLE transport -- truncate rather
         // than overflow if a response is ever longer than expected
         strlcpy(out->ipv4, ipv4_address, sizeof(out->ipv4));
-        strlcpy(out->ipv6, ipv6_address, sizeof(out->ipv6));
     }
 }
 

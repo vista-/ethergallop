@@ -56,8 +56,16 @@ typedef enum {
     NETDIAG_CAPTIVE_DETECTED,
 } netdiag_captive_status_t;
 
+typedef enum {
+    NETDIAG_FAMILY_PENDING,
+    NETDIAG_FAMILY_COMPLETE,
+    NETDIAG_FAMILY_NOT_APPLICABLE,
+} netdiag_family_state_t;
+
 typedef struct {
     uint32_t uptime_s; // seconds since boot at the time this pass ran
+    netdiag_family_state_t ipv4_state;
+    netdiag_family_state_t ipv6_state;
     netdiag_captive_status_t captive_portal;
     netdiag_ping_result_t ping_gw;
     netdiag_ping_result_t ping_1111;
@@ -77,8 +85,9 @@ typedef struct {
 #pragma pack(pop)
 
 /**
- * Returns the most recently completed diagnostic pass. A captive
- * portal result may stop a pass early; later tests then remain ran=false.
+ * Returns the latest diagnostic report. Family state shows whether each
+ * address family is pending, complete, or not applicable. A captive portal
+ * result may stop a pass early; later tests then remain ran=false.
  *
  * ponytail: single writer; consumers needing a consistent snapshot
  * should use netdiag_copy_report().
@@ -91,12 +100,10 @@ esp_err_t netdiag_register_report_cb(netdiag_report_cb_t cb, void *ctx);
 
 /**
  * Starts netdiag's event-driven diagnostic runner: subscribes to
- * connect's link/IP events and runs a diagnostic pass (gateway ping,
- * captive-portal check, then the remaining IP tests including PMTUD
- * to 1.1.1.1) every time a DHCPv4 lease is obtained -- never before.
- * A run already in progress when link drops is not force-aborted (each sub-test has its own
- * bounded timeout and will finish on its own); a new run simply
- * won't start again until GOT_IP fires again after the next LINK_UP.
+ * connect's link/IP events and runs each family's tests when that
+ * family acquires a usable address. A manual pass skips unavailable
+ * families. A run in progress when link drops is not force-aborted;
+ * generation checks discard its stale result.
  *
  * Call once, after connect_start(). Does not block. Returns an error
  * if its semaphore, task, command, or connect-event registration fails.
