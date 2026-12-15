@@ -11,4 +11,18 @@ menu "EtherGallop board"
         config ETHERGALLOP_S3_BOARD_DEV_WS_S3_ETH
             bool "dev-WS-S3-ETH"
     endchoice
+
+    if ETHERGALLOP_S3_BOARD_V067_YB
+        config ETHERGALLOP_V067_YB_W5500_SPI_CLOCK_MHZ
+            int "v0.67-YB W5500 SPI clock (MHz)"
+            range 1 80
+            default 33
+    endif
+
+    if ETHERGALLOP_S3_BOARD_DEV_WS_S3_ETH
+        config ETHERGALLOP_DEV_WS_S3_ETH_W5500_SPI_CLOCK_MHZ
+            int "dev-WS-S3-ETH W5500 SPI clock (MHz)"
+            range 1 80
+            default 33
+    endif
 endmenu

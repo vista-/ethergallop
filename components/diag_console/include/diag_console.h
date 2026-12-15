@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 /**
- * Starts a UART console REPL exposing two commands: `list` (show
+ * Starts a console REPL (USB Serial/JTAG on S3, UART on P4) with `list` (show
  * registered on-demand diagnostics, via diag_cmd_list()) and
  * `run <name>` (trigger one, via diag_cmd_run()).
  *

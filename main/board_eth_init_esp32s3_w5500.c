@@ -19,13 +19,12 @@
 #define W5500_PIN_CS        ETHERGALLOP_W5500_CS_GPIO
 #define W5500_PIN_INT       ETHERGALLOP_W5500_INT_GPIO
 #define W5500_PIN_RST       ETHERGALLOP_W5500_RESET_GPIO
-#define W5500_SPI_CLOCK_MHZ 33 // W5500 supports faster depending on board layout/revision; start conservative
 #define W5500_POLL_PERIOD_MS 10 // only used if W5500_PIN_INT is -1 above
 
 esp_eth_handle_t board_eth_init(void)
 {
-    esp_log_level_set("esp_eth", ESP_LOG_VERBOSE);
-    esp_log_level_set("esp_eth.netif.netif_glue", ESP_LOG_VERBOSE);
+    esp_log_level_set("esp_eth", ESP_LOG_INFO);
+    esp_log_level_set("esp_eth.netif.netif_glue", ESP_LOG_INFO);
     ESP_LOGI("BOARD_ETH", "***** %s W5500 board_eth_init *****", ETHERGALLOP_BOARD_VERSION);
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -44,7 +43,7 @@ esp_eth_handle_t board_eth_init(void)
 
     spi_device_interface_config_t spi_devcfg = {
         .mode = 0,
-        .clock_speed_hz = W5500_SPI_CLOCK_MHZ * 1000 * 1000,
+        .clock_speed_hz = ETHERGALLOP_W5500_SPI_CLOCK_MHZ * 1000 * 1000,
         .queue_size = 20,
         .spics_io_num = W5500_PIN_CS,
     };

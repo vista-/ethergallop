@@ -1,4 +1,7 @@
 # Shared ESP32-S3 + W5500 settings for both board revisions.
+# USB Serial/JTAG must be the primary console to accept REPL input.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 #
 # CONFIG_PM_ENABLE / CONFIG_FREERTOS_USE_TICKLESS_IDLE are already
 # set in the shared sdkconfig.defaults and apply here too -- ESP-IDF

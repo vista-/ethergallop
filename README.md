@@ -15,6 +15,12 @@ idf.py --preset default -p PORT flash monitor
 
 In the ESP-IDF VS Code extension, run **ESP-IDF: Select Project Configuration**, choose the matching preset, then build or flash. The extension remembers the selection for this workspace. Remove any old `idf.customExtraVars.IDF_TARGET` workspace override; the preset now chooses the target.
 
+S3 presets use USB Serial/JTAG as the primary console. If reusing an existing generated `sdkconfig` from another checkout, select **USB Serial/JTAG Controller** as the primary console in menuconfig; defaults only apply when that config is first created.
+
 To roll back to the old workflow, build without a preset after removing or renaming `CMakePresets.json`; the root `sdkconfig` is unchanged.
 
 The S3 flash layout has two 2 MiB OTA slots. See the [partition migration guide](docs/esp32s3-ota-partition-migration.md) before upgrading a device that has the old single-app layout.
+
+## W5500 SPI clock
+
+Each S3 board preset has its own W5500 SPI clock setting under **EtherGallop board** in menuconfig. Both v0.67-YB and dev-WS-S3-ETH default to 33 MHz.

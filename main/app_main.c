@@ -88,7 +88,7 @@ void app_main(void)
     startup_check(lldp_start(eth_handle));
 #endif
 
-    // UART console: "list" shows registered on-demand diagnostics
+    // Console: "list" shows registered on-demand diagnostics
     // and capture controls; "run <name>" fires one manually. BLE
     // requests use the GATT Command characteristic.
     startup_check(diag_console_start());
