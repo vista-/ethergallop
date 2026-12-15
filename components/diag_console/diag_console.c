@@ -29,7 +29,7 @@ esp_err_t diag_console_start(void)
 {
     esp_console_repl_t *repl = NULL;
     esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
-    repl_config.prompt = "netdbg>";
+    repl_config.prompt = "ethergallop>";
 
 #if CONFIG_IDF_TARGET_ESP32S3
     esp_console_dev_usb_serial_jtag_config_t usb_config = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();

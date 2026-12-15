@@ -8,7 +8,7 @@ elseif(target STREQUAL "esp32s3")
     set(ble_requires "ble_gatt;app_update")
     set(capture_requires "capture")
 else()
-    message(FATAL_ERROR "netdbg: no board_eth_init implementation for this target -- "
+    message(FATAL_ERROR "ethergallop: no board_eth_init implementation for this target -- "
                          "add one alongside board_eth_init_esp32p4.c/board_eth_init_esp32s3_w5500.c")
 endif()
 
