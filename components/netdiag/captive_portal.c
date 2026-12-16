@@ -8,7 +8,7 @@ static const char *TAG = "netdiag/captive";
 
 #define CAPPORT_APPLE_URL "http://captive.apple.com/hotspot-detect.html"
 #define CAPPORT_MICROSOFT_URL "http://www.msftconnecttest.com/connecttest.txt"
-#define CAPPORT_HTTP_TIMEOUT_MS 5000
+#define CAPPORT_HTTP_TIMEOUT_MS 1000
 #define CAPPORT_RESPONSE_MAX 96
 
 typedef struct {

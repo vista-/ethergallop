@@ -3393,8 +3393,7 @@ CONFIG_LWIP_ND6=y
 # CONFIG_LWIP_ND6_SUPPORT_STATIC_ENTRIES is not set
 # default:
 # CONFIG_LWIP_FORCE_ROUTER_FORWARDING is not set
-# default:
-CONFIG_LWIP_MAX_SOCKETS=10
+CONFIG_LWIP_MAX_SOCKETS=12
 # default:
 # CONFIG_LWIP_USE_ONLY_LWIP_SELECT is not set
 # default:
@@ -4397,15 +4396,6 @@ CONFIG_WL_SECTOR_SIZE_4096=y
 # default:
 CONFIG_WL_SECTOR_SIZE=4096
 # end of Wear Levelling
-
-#
-# cJSON
-#
-# default:
-CONFIG_CJSON_NESTING_LIMIT=1000
-# default:
-CONFIG_CJSON_CIRCULAR_LIMIT=10000
-# end of cJSON
 # end of Component config
 
 # default:
