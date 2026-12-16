@@ -43,7 +43,7 @@ Run 0 first. Run 1 and 2 separately before structural edits. Implement 2A before
 
 ## 0. Establish the baseline
 
-No tracked project test harness was found. Use an ESP-IDF 6.1 environment matching the target lock files. Run in a clean checkout with Git metadata and fresh preset build directories to avoid cached menuconfig masking missing defaults. Do not delete the user's working builds. From the repository root run the following.
+At the baseline there was no tracked project test harness. The refactor adds `sh tests/run.sh` and records [build results and remaining checks](verification.md). Use an ESP-IDF 6.1 environment matching the target lock files. Run in a clean checkout with Git metadata and fresh preset build directories to avoid cached menuconfig masking missing defaults. Do not delete the user's working builds. From the repository root run the following.
 
 ```sh
 git rev-parse HEAD
