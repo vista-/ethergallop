@@ -243,16 +243,18 @@ static void netdiag_run_once(void)
 
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
     esp_netif_ip_info_t ip_info;
+    ping_session_t *gateway = NULL;
     if (netif && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.gw.addr != 0) {
         ip_addr_t gw = IPADDR4_INIT(ip_info.gw.addr);
         char gw_str[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &(gw), gw_str, INET_ADDRSTRLEN);
-        ping_host(gw_str, &report.ping_gw);
+        gateway = ping_start(gw_str, false, 0);
     } else {
         ESP_LOGW(TAG, "No gateway address available -- skipping gateway ping");
     }
 
     report.captive_portal = netdiag_detect_captive_portal();
+    if (gateway) ping_collect(gateway, &report.ping_gw);
     if (report.captive_portal == NETDIAG_CAPTIVE_DETECTED) {
         connect_ipv6_detail_t detail = {0};
         connect_copy_ipv6_detail(&detail);
@@ -272,11 +274,10 @@ static void netdiag_run_once(void)
         return;
     }
 
-    ping_host("1.1.1.1", &report.ping_1111);
-    ping_host("google.com", &report.ping_google);
-
-    // Give the pings above a moment to finish before opening the TCP test
-    vTaskDelay(pdMS_TO_TICKS(3000));
+    ping_session_t *cloudflare = ping_start("1.1.1.1", false, 0);
+    ping_session_t *google = ping_start("google.com", false, 0);
+    ping_collect(cloudflare, &report.ping_1111);
+    ping_collect(google, &report.ping_google);
 
     tcp_connect_test("google.com", 80, &report.tcp_google_80);
 
@@ -330,13 +331,17 @@ static void netdiag_run_ipv6(void)
     memset(&report.pmtud_v6, 0, sizeof(report.pmtud_v6));
     publish_ipv6_report(&report, ipv4_generation, ipv6_generation);
 
+    ping_session_t *gateway = NULL;
     if (detail.ra_router_valid && detail.ra_router[0])
-        ping_host_ipv6_scoped(detail.ra_router, detail.ra_router_scope_id, &report.ping_gw_v6);
-    ping_host_ipv6("2606:4700:4700::1111", &report.ping_1111_v6);
-    ping_host_ipv6("google.com", &report.ping_google_v6);
+        gateway = ping_start(detail.ra_router, true, detail.ra_router_scope_id);
+    ping_session_t *cloudflare = ping_start("2606:4700:4700::1111", true, 0);
+    ping_session_t *google = ping_start("google.com", true, 0);
     tcp_connect_test_ipv6("google.com", 80, &report.tcp_google_80_v6);
     get_ext_ip_ipv6(&report.ext_ip_v6);
     pmtud_discover_ipv6(&report.pmtud_v6);
+    if (gateway) ping_collect(gateway, &report.ping_gw_v6);
+    ping_collect(cloudflare, &report.ping_1111_v6);
+    ping_collect(google, &report.ping_google_v6);
     connect_copy_ipv6_detail(&detail);
     if (!detail.global_valid) { netdiag_clear_ipv6(); return; }
     report.ipv6_state = NETDIAG_FAMILY_COMPLETE;

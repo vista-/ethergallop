@@ -1,15 +1,8 @@
 #pragma once
 #include "netdiag.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+typedef struct ping_session ping_session_t;
 
-/** out may be NULL if the caller doesn't want the result recorded. */
-void ping_host(const char *host, netdiag_ping_result_t *out);
-void ping_host_ipv6(const char *host, netdiag_ping_result_t *out);
-void ping_host_ipv6_scoped(const char *host, uint8_t scope_id, netdiag_ping_result_t *out);
-
-#ifdef __cplusplus
-}
-#endif
+// Collect each started session once, including on early exits.
+ping_session_t *ping_start(const char *host, bool ipv6, uint8_t scope_id);
+void ping_collect(ping_session_t *session, netdiag_ping_result_t *out);
