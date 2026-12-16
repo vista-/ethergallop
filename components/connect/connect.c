@@ -284,8 +284,7 @@ void lwip_dhcp_on_extra_option(struct dhcp *dhcp, uint8_t state, uint8_t option,
     if (option == 114) {
         bool is_unrestricted =
             len == sizeof(unrestricted) - 1 &&
-            copy_len == len &&
-            memcmp(value, unrestricted, len) == 0;
+            pbuf_memcmp(p, offset, unrestricted, len) == 0;
         capport_captive = !is_unrestricted;
     }
 

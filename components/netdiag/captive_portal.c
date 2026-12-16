@@ -80,9 +80,10 @@ static captive_probe_result_t captive_portal_probe(const char *url, const char *
 
 netdiag_captive_status_t netdiag_detect_captive_portal(void)
 {
-    const connect_dhcp_detail_t *dhcp = connect_get_dhcp_detail();
-    if (dhcp->valid && dhcp->capport_option_present) {
-        return dhcp->capport_option_captive
+    connect_dhcp_detail_t dhcp;
+    connect_copy_dhcp_detail(&dhcp);
+    if (dhcp.valid && dhcp.capport_option_present) {
+        return dhcp.capport_option_captive
                    ? NETDIAG_CAPTIVE_DETECTED
                    : NETDIAG_CAPTIVE_NOT_DETECTED;
     }
