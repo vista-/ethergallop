@@ -16,14 +16,12 @@
 #include "host/ble_uuid.h"
 #include "psa/crypto.h"
 #include "os/os_mbuf.h"
-#include "miniz.h"
+#include "ota_block.h"
 
 #define OTA_QUEUE_DEPTH 8
 #define OTA_CHUNK_MAX 512
 #define OTA_IMAGE_MAX (2U * 1024U * 1024U)
 #define OTA_RESUME_MS 30000
-#define OTA_RAW_BLOCK 16384U
-#define OTA_COMPRESSED_BLOCK_MAX 16402U
 #define OTA_COMPRESSED_DATA_MAX 508U
 #define OTA_COMPRESSED_WINDOW 6U
 
@@ -77,9 +75,7 @@ static esp_ota_handle_t ota_handle;
 static bool ota_open;
 static uint8_t *compressed_output;
 static tinfl_decompressor *decompressor;
-static uint8_t block_header_bytes;
-static uint16_t block_input_remaining;
-static size_t block_output_len;
+static ota_block_t block;
 
 #if defined(CONFIG_ETHERGALLOP_S3_BOARD_V067_YB)
 #define THIS_BOARD_ID 1
@@ -385,18 +381,11 @@ void ble_ota_on_disconnect(uint16_t conn)
     portEXIT_CRITICAL(&mux);
 }
 
-static void reset_compressed_block(void)
-{
-    block_header_bytes = 0;
-    block_input_remaining = 0;
-    block_output_len = 0;
-}
-
 static void free_compressed_buffers(void)
 {
     free(compressed_output); compressed_output = NULL;
     free(decompressor); decompressor = NULL;
-    reset_compressed_block();
+    block = (ota_block_t){0};
 }
 
 static void fail(uint8_t err)
@@ -414,42 +403,18 @@ static uint8_t consume_compressed(const uint8_t *data, size_t len)
     uint32_t cursor = encoded_consumed;
     while (len) {
         if (committed >= image_size) return ERR_FORMAT;
-        if (block_header_bytes < 2) {
-            block_input_remaining |= (uint16_t)*data++ << (8 * block_header_bytes);
-            ++block_header_bytes;
-            ++cursor;
-            --len;
-            if (block_header_bytes == 2) {
-                if (!block_input_remaining || block_input_remaining > OTA_COMPRESSED_BLOCK_MAX)
-                    return ERR_FORMAT;
-                tinfl_init(decompressor);
-            }
-            continue;
-        }
-
-        size_t in_len = len < block_input_remaining ? len : block_input_remaining;
-        size_t offered = in_len;
         size_t wanted = image_size - committed < OTA_RAW_BLOCK ? image_size - committed : OTA_RAW_BLOCK;
-        size_t out_len = wanted - block_output_len;
-        uint32_t flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-        if (offered < block_input_remaining) flags |= TINFL_FLAG_HAS_MORE_INPUT;
-        tinfl_status rc = tinfl_decompress(decompressor, data, &in_len, compressed_output,
-            compressed_output + block_output_len, &out_len, flags);
-        if (in_len != offered) return ERR_FORMAT;
-        block_input_remaining -= in_len;
-        block_output_len += out_len;
-        data += in_len;
-        len -= in_len;
-        cursor += in_len;
-        if (rc == TINFL_STATUS_NEEDS_MORE_INPUT && block_input_remaining) continue;
-        if (rc != TINFL_STATUS_DONE || block_input_remaining || block_output_len != wanted)
-            return ERR_FORMAT;
+        size_t before = len;
+        block_result_t result = ota_decode_block(&block, decompressor, compressed_output, wanted, &data, &len);
+        cursor += before - len;
+        if (result == BLOCK_INVALID) return ERR_FORMAT;
+        if (result == BLOCK_PARTIAL) continue;
         if (esp_ota_write(ota_handle, compressed_output, wanted) != ESP_OK) return ERR_FLASH;
         portENTER_CRITICAL(&mux);
         committed += wanted;
         encoded_consumed = encoded_committed = cursor;
         portEXIT_CRITICAL(&mux);
-        reset_compressed_block();
+        block = (ota_block_t){0};
         notify_status();
     }
     portENTER_CRITICAL(&mux); encoded_consumed = cursor; portEXIT_CRITICAL(&mux);
@@ -471,7 +436,7 @@ static void worker_task(void *arg)
                 if (state == ST_STARTING && job.board_id == THIS_BOARD_ID && job.size == image_size &&
                     job.compressed == compressed_mode && (!job.compressed || job.offset == encoded_total) &&
                     memcmp(job.digest, declared_hash, 32) == 0) {
-                    reset_compressed_block();
+                    block = (ota_block_t){0};
                     portENTER_CRITICAL(&mux);
                     encoded_expected = encoded_consumed = encoded_committed;
                     state = ST_RECEIVING;
@@ -506,7 +471,7 @@ static void worker_task(void *arg)
                              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
                     fail(ERR_BUSY); continue;
                 }
-                reset_compressed_block();
+                block = (ota_block_t){0};
             }
             if (esp_ota_begin(target_partition, job.size, &ota_handle) != ESP_OK) { fail(ERR_FLASH); continue; }
             ota_open = true;
@@ -526,7 +491,7 @@ static void worker_task(void *arg)
             if (state != ST_RECEIVING) continue;
             if ((!compressed_mode && (expected != image_size || committed != image_size)) ||
                 (compressed_mode && (encoded_expected != encoded_total || encoded_consumed != encoded_total ||
-                 encoded_committed != encoded_total || block_header_bytes || committed != image_size))) {
+                 encoded_committed != encoded_total || block.header_bytes || committed != image_size))) {
                 fail(ERR_SIZE); continue;
             }
             set_state(ST_VERIFYING, ERR_NONE); notify_status();
