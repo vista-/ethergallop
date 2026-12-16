@@ -1,3 +1,4 @@
+#include "connect.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <string.h>
@@ -12,26 +13,31 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "lwip/inet.h"
-#include "lwip/prot/ip4.h"
+#include "lwip/inet_chksum.h"
+#include "probe_packet.h"
 #include "route_probe.h"
 
 #define ROUTE_PROBE_TIMEOUT_MS 1000
 #define ROUTE_PROBE_MTR_INTERVAL_US 1000000
 #define ROUTE_PROBE_WAIT_SLICE_US 50000
 #define ICMP_HEADER_SIZE 8
-#define IPV4_MIN_HEADER_SIZE 20
 #define ICMP_ECHO_REQUEST 8
-#define ICMP_ECHO_REPLY 0
-#define ICMP_DEST_UNREACHABLE 3
-#define ICMP_TIME_EXCEEDED 11
 #define ICMP6_ECHO_REQUEST 128
-#define ICMP6_ECHO_REPLY 129
-#define ICMP6_DEST_UNREACHABLE 1
-#define ICMP6_TIME_EXCEEDED 3
+
+static const char *route_probe_mode_name(route_probe_mode_t mode)
+{
+    switch (mode) {
+        case ROUTE_PROBE_MODE_PING: return "ping";
+        case ROUTE_PROBE_MODE_TRACEROUTE: return "traceroute";
+        case ROUTE_PROBE_MODE_MTR: return "mtr";
+        default: return "unknown";
+    }
+}
 
 static const char *TAG = "route_probe";
 
 typedef struct {
+    uint32_t link_id, run_id;
     route_probe_mode_t mode;
     char host[ROUTE_PROBE_HOST_MAX];
     uint8_t ttl;
@@ -50,14 +56,6 @@ typedef struct {
     int family;
 } probe_target_t;
 
-typedef struct {
-    route_probe_status_t status;
-    char responder[ROUTE_PROBE_ADDRESS_MAX];
-    float rtt_ms;
-    uint16_t id;
-    uint16_t sequence;
-} received_probe_t;
-
 static QueueHandle_t s_request_queue;
 static SemaphoreHandle_t s_state_mutex;
 static TaskHandle_t s_worker_task;
@@ -68,28 +66,10 @@ static route_probe_report_t s_report;
 static route_probe_report_cb_t s_report_cb;
 static void *s_report_cb_ctx;
 
-static uint16_t read_u16_be(const uint8_t *bytes)
-{
-    return (uint16_t)((uint16_t)bytes[0] << 8) | bytes[1];
-}
-
 static void write_u16_be(uint8_t *bytes, uint16_t value)
 {
     bytes[0] = (uint8_t)(value >> 8);
     bytes[1] = (uint8_t)value;
-}
-
-static uint16_t icmp_checksum(const uint8_t *data, size_t length)
-{
-    uint32_t sum = 0;
-    while (length >= 2) {
-        sum += read_u16_be(data);
-        data += 2;
-        length -= 2;
-    }
-    if (length) sum += (uint16_t)data[0] << 8;
-    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-    return (uint16_t)~sum;
 }
 
 static bool request_stop_requested(void)
@@ -175,7 +155,10 @@ static int send_probe(int sock, const probe_target_t *target, uint8_t ttl,
     packet[0] = target->family == AF_INET ? ICMP_ECHO_REQUEST : ICMP6_ECHO_REQUEST;
     write_u16_be(packet + 4, id);
     write_u16_be(packet + 6, sequence);
-    if (target->family == AF_INET) write_u16_be(packet + 2, icmp_checksum(packet, sizeof(packet)));
+    if (target->family == AF_INET) {
+        uint16_t checksum = inet_chksum(packet, sizeof(packet));
+        memcpy(packet + 2, &checksum, sizeof(checksum));
+    }
     int ttl_opt = ttl;
     int level = target->family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
     int option = target->family == AF_INET ? IP_TTL : IPV6_UNICAST_HOPS;
@@ -186,94 +169,6 @@ static int send_probe(int sock, const probe_target_t *target, uint8_t ttl,
     if (sent < 0) { ESP_LOGE(TAG, "sendto: errno %d", errno); return errno; };
     if (sent != sizeof(packet)) return EIO;
     return 0;
-}
-
-static bool decode_response(const uint8_t *packet, size_t packet_len,
-                            const struct sockaddr_storage *from, int family,
-                            received_probe_t *response)
-{
-    if (family == AF_INET6) {
-        const uint8_t *icmp = packet;
-        size_t icmp_len = packet_len;
-        /* Some lwIP configurations include the outer IPv6 header, others expose ICMPv6 only. */
-        if (packet_len >= 40 && (packet[0] >> 4) == 6) {
-            size_t off = 40;
-            uint8_t next = packet[6];
-            while (next == 0 || next == 43 || next == 60 || next == 44) {
-                if (off + 8 > packet_len) return false;
-                uint8_t following = packet[off];
-                size_t ext_len = next == 44 ? 8 : ((size_t)packet[off + 1] + 1) * 8;
-                if (ext_len > packet_len - off) return false;
-                next = following; off += ext_len;
-            }
-            if (next != IPPROTO_ICMPV6) return false;
-            icmp = packet + off; icmp_len = packet_len - off;
-        }
-        if (icmp_len < ICMP_HEADER_SIZE) return false;
-        uint8_t type = icmp[0];
-        if (type == ICMP6_ECHO_REPLY) {
-            response->id = read_u16_be(icmp + 4); response->sequence = read_u16_be(icmp + 6);
-            response->status = ROUTE_PROBE_ECHO_REPLY;
-        } else if (type == ICMP6_TIME_EXCEEDED || type == ICMP6_DEST_UNREACHABLE) {
-            const uint8_t *quoted = icmp + ICMP_HEADER_SIZE;
-            size_t quoted_len = icmp_len - ICMP_HEADER_SIZE;
-            if (quoted_len < 40 || (quoted[0] >> 4) != 6) return false;
-            uint8_t next = quoted[6]; size_t off = 40;
-            while (next == 0 || next == 43 || next == 60 || next == 44) {
-                if (off + 8 > quoted_len) return false;
-                uint8_t following = quoted[off];
-                size_t ext_len = next == 44 ? 8 : ((size_t)quoted[off + 1] + 1) * 8;
-                if (ext_len > quoted_len - off) return false;
-                next = following; off += ext_len;
-            }
-            if (next != IPPROTO_ICMPV6 || quoted_len - off < ICMP_HEADER_SIZE ||
-                quoted[off] != ICMP6_ECHO_REQUEST) return false;
-            response->id = read_u16_be(quoted + off + 4); response->sequence = read_u16_be(quoted + off + 6);
-            response->status = type == ICMP6_TIME_EXCEEDED && icmp[1] == 0 ? ROUTE_PROBE_TTL_EXCEEDED :
-                               type == ICMP6_DEST_UNREACHABLE ? ROUTE_PROBE_DEST_UNREACHABLE : ROUTE_PROBE_ICMP_ERROR;
-        } else return false;
-        if (!inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)from)->sin6_addr,
-                       response->responder, sizeof(response->responder))) response->responder[0] = '\0';
-        return true;
-    }
-    if (packet_len < IPV4_MIN_HEADER_SIZE + ICMP_HEADER_SIZE) return false;
-    if ((packet[0] >> 4) != 4 || packet[9] != IPPROTO_ICMP) return false;
-
-    size_t outer_header_len = (packet[0] & 0x0f) * 4;
-    if (outer_header_len < IPV4_MIN_HEADER_SIZE ||
-        packet_len < outer_header_len + ICMP_HEADER_SIZE) return false;
-
-    const uint8_t *icmp = packet + outer_header_len;
-    uint8_t type = icmp[0];
-    if (type == ICMP_ECHO_REPLY) {
-        response->id = read_u16_be(icmp + 4);
-        response->sequence = read_u16_be(icmp + 6);
-        response->status = ROUTE_PROBE_ECHO_REPLY;
-    } else if (type == ICMP_TIME_EXCEEDED || type == ICMP_DEST_UNREACHABLE) {
-        const uint8_t *quoted_ip = icmp + ICMP_HEADER_SIZE;
-        size_t quoted_len = packet_len - outer_header_len - ICMP_HEADER_SIZE;
-        if (quoted_len < IPV4_MIN_HEADER_SIZE ||
-            (quoted_ip[0] >> 4) != 4 || quoted_ip[9] != IPPROTO_ICMP) return false;
-        size_t quoted_header_len = (quoted_ip[0] & 0x0f) * 4;
-        if (quoted_header_len < IPV4_MIN_HEADER_SIZE ||
-            quoted_len < quoted_header_len + ICMP_HEADER_SIZE) return false;
-        const uint8_t *quoted_icmp = quoted_ip + quoted_header_len;
-        if (quoted_icmp[0] != ICMP_ECHO_REQUEST) return false;
-        response->id = read_u16_be(quoted_icmp + 4);
-        response->sequence = read_u16_be(quoted_icmp + 6);
-        response->status = type == ICMP_TIME_EXCEEDED && icmp[1] == 0 ?
-                           ROUTE_PROBE_TTL_EXCEEDED :
-                           type == ICMP_DEST_UNREACHABLE ?
-                           ROUTE_PROBE_DEST_UNREACHABLE : ROUTE_PROBE_ICMP_ERROR;
-    } else {
-        return false;
-    }
-
-    if (!inet_ntop(AF_INET, &((const struct sockaddr_in *)from)->sin_addr, response->responder,
-                   sizeof(response->responder))) {
-        response->responder[0] = '\0';
-    }
-    return true;
 }
 
 static int receive_matching(int sock, pending_probe_t *probes, size_t probe_count,
@@ -428,14 +323,16 @@ static void run_traceroute(const route_probe_request_t *request,
             store_response(hop, &response);
             if (response.status == ROUTE_PROBE_ECHO_REPLY ||
                 response.status == ROUTE_PROBE_DEST_UNREACHABLE) break;
-        } else if (result < 0 && result != -2) {
+        } else if (result == -2) {
+            --report->hop_count;
+            break;
+        } else if (result < 0) {
             hop->status = ROUTE_PROBE_SEND_ERROR;
             hop->error_code = error_code;
             report->error_code = error_code;
             break;
-        } else if (result == -2) {
-            break;
         }
+        publish_report(report);
     }
     close(sock);
 }
@@ -554,6 +451,8 @@ static void route_probe_worker(void *arg)
         report.valid = true;
         report.active = true;
         report.mode = request.mode;
+        report.link_id = request.link_id;
+        report.run_id = request.run_id;
         strlcpy(report.target, request.host, sizeof(report.target));
         switch (request.mode) {
             case ROUTE_PROBE_MODE_PING:
@@ -620,6 +519,8 @@ static esp_err_t enqueue_request(route_probe_mode_t mode, const char *host, uint
         xSemaphoreGive(s_state_mutex);
         return ESP_ERR_INVALID_STATE;
     }
+    request.link_id = connect_snapshot(NULL, NULL).link_id;
+    request.run_id = s_report.run_id == UINT32_MAX ? 1 : s_report.run_id + 1;
     if (xQueueSend(s_request_queue, &request, 0) != pdTRUE) {
         xSemaphoreGive(s_state_mutex);
         return ESP_ERR_NO_MEM;
@@ -629,6 +530,8 @@ static esp_err_t enqueue_request(route_probe_mode_t mode, const char *host, uint
     memset(&s_report, 0, sizeof(s_report));
     s_report.valid = true;
     s_report.active = true;
+    s_report.link_id = request.link_id;
+    s_report.run_id = request.run_id;
     s_report.mode = mode;
     strlcpy(s_report.target, host, sizeof(s_report.target));
     cb = s_report_cb;
@@ -690,28 +593,4 @@ esp_err_t route_probe_register_report_cb(route_probe_report_cb_t cb, void *ctx)
     xSemaphoreGive(s_state_mutex);
     if (have_report) cb(ctx);
     return ESP_OK;
-}
-
-const char *route_probe_mode_name(route_probe_mode_t mode)
-{
-    switch (mode) {
-        case ROUTE_PROBE_MODE_PING: return "ping";
-        case ROUTE_PROBE_MODE_TRACEROUTE: return "traceroute";
-        case ROUTE_PROBE_MODE_MTR: return "mtr";
-        default: return "unknown";
-    }
-}
-
-const char *route_probe_status_name(route_probe_status_t status)
-{
-    switch (status) {
-        case ROUTE_PROBE_ECHO_REPLY: return "echoReply";
-        case ROUTE_PROBE_TTL_EXCEEDED: return "ttlExceeded";
-        case ROUTE_PROBE_DEST_UNREACHABLE: return "destinationUnreachable";
-        case ROUTE_PROBE_ICMP_ERROR: return "icmpError";
-        case ROUTE_PROBE_TIMEOUT: return "timeout";
-        case ROUTE_PROBE_SEND_ERROR: return "sendError";
-        case ROUTE_PROBE_RESOLVE_ERROR: return "resolveError";
-        default: return "unknown";
-    }
 }

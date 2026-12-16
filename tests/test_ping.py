@@ -12,7 +12,9 @@ source = """
 #include <stdint.h>
 typedef unsigned TickType_t;
 typedef int *SemaphoreHandle_t;
-typedef struct { bool ran; unsigned sent; } netdiag_ping_result_t;
+enum { TEST_TIMEOUT };
+typedef int ping_key_t;
+typedef struct { int status; bool ran; unsigned sent; } netdiag_ping_result_t;
 typedef struct ping_session ping_session_t;
 static unsigned now, deleted;
 #define xTaskGetTickCount() now

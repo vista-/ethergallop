@@ -9,7 +9,7 @@
 #include "esp_eth.h"
 #include "lwip/prot/ethernet.h"
 #include "esp_vfs_l2tap.h"
-#include "net_tlv.h"
+#include "lldp_tlv.h"
 #include "lldp_proto.h"
 #include "connect.h"
 #include "lldp.h"
@@ -137,15 +137,14 @@ static void parse_org_specific(const uint8_t *tlv, uint16_t tlv_len, lldp_neighb
 
 static void process_lldpdu(const uint8_t *buf, int len)
 {
-    lldp_neighbor_t neighbor = {0};
+    lldp_neighbor_t neighbor = { .link_id = connect_snapshot(NULL, NULL).link_id };
     bool have_chassis = false;
     bool have_port = false;
     bool have_ttl = false;
-    net_tlv_reader_t r;
-    net_tlv_reader_init(&r, buf, len, NET_TLV_FORMAT_LLDP);
+    lldp_reader_t r = { .data = buf, .remaining = len };
 
-    net_tlv_t tlv;
-    while (net_tlv_reader_next(&r, &tlv)) {
+    lldp_tlv_t tlv;
+    while (lldp_next(&r, &tlv)) {
         if (tlv.type == LLDP_TLV_END) break;
 
         switch (tlv.type) {
@@ -242,7 +241,7 @@ static void lldp_tx_task(void *arg)
         hdr->type = htons(LLDP_ETHERTYPE);
 
         uint8_t *lldpdu = frame + sizeof(struct eth_hdr);
-        int off = 0;
+        size_t off = 0;
         char system_name[sizeof(s_system_name)];
         portENTER_CRITICAL(&s_neighbor_mux);
         memcpy(system_name, s_system_name, sizeof(system_name));
@@ -250,21 +249,24 @@ static void lldp_tx_task(void *arg)
 
         lldp_chassis_id_mac_t chassis = { .subtype = 4 }; // 4 = MAC address
         memcpy(chassis.mac, our_mac, 6);
-        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_CHASSIS_ID,
+        // Six 2-byte TLV headers, three fixed IDs/timers, port label, name.
+        _Static_assert(12 + sizeof(chassis) + sizeof(lldp_port_id_local_t) + sizeof(lldp_ttl_t) +
+                       4 + sizeof(system_name) <= sizeof(frame) - sizeof(*hdr), "LLDP frame too small");
+        lldp_append(lldpdu, &off, LLDP_TLV_CHASSIS_ID,
                                (const uint8_t *)&chassis, sizeof(chassis));
 
         lldp_port_id_local_t port_id = { .subtype = 7, .id = { '1' } }; // 7 = locally assigned
-        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_ID,
+        lldp_append(lldpdu, &off, LLDP_TLV_PORT_ID,
                                (const uint8_t *)&port_id, sizeof(port_id));
 
         lldp_ttl_t ttl = { .ttl_seconds = htons(LLDP_TTL_SEC) };
-        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_TTL,
+        lldp_append(lldpdu, &off, LLDP_TLV_TTL,
                                (const uint8_t *)&ttl, sizeof(ttl));
 
-        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_PORT_DESC, (const uint8_t *)"TEST", 4);
-        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_SYSTEM_NAME,
+        lldp_append(lldpdu, &off, LLDP_TLV_PORT_DESC, (const uint8_t *)"TEST", 4);
+        lldp_append(lldpdu, &off, LLDP_TLV_SYSTEM_NAME,
                                (const uint8_t *)system_name, strlen(system_name));
-        net_tlv_writer_append(lldpdu, &off, NET_TLV_FORMAT_LLDP, LLDP_TLV_END, NULL, 0);
+        lldp_append(lldpdu, &off, LLDP_TLV_END, NULL, 0);
 
         int total_len = sizeof(struct eth_hdr) + off;
         int frame_len = total_len < 60 ? 60 : total_len; // pad to Ethernet minimum

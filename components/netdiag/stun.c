@@ -1,5 +1,5 @@
 #include <string.h>
-#include <math.h>
+#include "rtt.h"
 #include <sys/socket.h>
 #include <netdb.h>
 #include "esp_log.h"
@@ -8,7 +8,7 @@
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
 #include "stun_proto.h"
-#include "netdiag_internal.h"
+#include "connect.h"
 #include "stun.h"
 
 static const char *TAG = "netdiag/stun";
@@ -31,11 +31,6 @@ static const char *TAG = "netdiag/stun";
 #define STUN_PROBE_COUNT 100
 #define STUN_PROBE_TIMEOUT_MS 200  // per-probe wait for a matching reply
 #define STUN_PROBE_INTERVAL_MS 10  // gap between probes
-// Both are illustrative defaults -- the original's exact
-// crate::constants::UDP_PROBE_TIMEOUT/INTERVAL values weren't visible
-// in the fetched file (defined elsewhere in that repo), so tune these
-// for your link rather than trusting them as authoritative.
-
 typedef struct {
     uint8_t txid[12];
     uint32_t seq;
@@ -76,6 +71,7 @@ void stun_udp_loss_probe(netdiag_stun_result_t *out)
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM };
     struct addrinfo *res;
     if (getaddrinfo(STUN_HOST, NULL, &hints, &res) != 0) {
+        if (out) out->status = TEST_DNS;
         ESP_LOGE(TAG, "DNS resolve failed for %s", STUN_HOST);
         return;
     }
@@ -107,12 +103,11 @@ void stun_udp_loss_probe(netdiag_stun_result_t *out)
 
     uint32_t sent = 0, received = 0, out_of_order = 0, max_arrived_seq = 0;
     int sample_count = 0;
-    double rtt_sum = 0.0;
 
     ESP_LOGI(TAG, "STUN loss/RTT probe: %s:%d, %d packets", STUN_HOST, STUN_PORT, STUN_PROBE_COUNT);
 
     for (uint32_t seq = 1; seq <= STUN_PROBE_COUNT; seq++) {
-        if (!s_link_up) {
+        if (!connect_snapshot(NULL, NULL).link_id) {
             ESP_LOGW(TAG, "STUN probe: link down, aborting early at %" PRIu32 "/%d sent",
                      sent, STUN_PROBE_COUNT);
             break;
@@ -130,7 +125,6 @@ void stun_udp_loss_probe(netdiag_stun_result_t *out)
         sent++;
 
         int64_t deadline_us = probes[idx].send_time_us + (int64_t)STUN_PROBE_TIMEOUT_MS * 1000;
-        bool got_current = false;
 
         while (true) {
             int64_t now = esp_timer_get_time();
@@ -152,7 +146,6 @@ void stun_udp_loss_probe(netdiag_stun_result_t *out)
             received++;
             double rtt_ms = (esp_timer_get_time() - probes[rx_seq - 1].send_time_us) / 1000.0;
             rtt_samples[sample_count++] = rtt_ms;
-            rtt_sum += rtt_ms;
 
             if (rx_seq < max_arrived_seq) {
                 out_of_order++;
@@ -160,10 +153,9 @@ void stun_udp_loss_probe(netdiag_stun_result_t *out)
                 max_arrived_seq = rx_seq;
             }
 
-            if (rx_seq == seq) { got_current = true; break; }
+            if (rx_seq == seq) break;
             // else: credited a late reply to an earlier probe -- keep waiting for this one
         }
-        (void)got_current;
 
         if (seq % 100 == 0) {
             ESP_LOGI(TAG, "STUN probe progress: %" PRIu32 "/%d sent, %" PRIu32 " received",
@@ -178,44 +170,28 @@ void stun_udp_loss_probe(netdiag_stun_result_t *out)
     double loss_pct = sent ? ((double)(sent - received) * 100.0 / sent) : 0.0;
     double ooo_pct = received ? ((double)out_of_order * 100.0 / received) : 0.0;
 
-    double rtt_avg = sample_count ? rtt_sum / sample_count : 0.0;
-    double rtt_min = 0.0, rtt_max = 0.0, jitter = 0.0;
-    if (sample_count) {
-        rtt_min = rtt_max = rtt_samples[0];
-        for (int i = 1; i < sample_count; i++) {
-            if (rtt_samples[i] < rtt_min) rtt_min = rtt_samples[i];
-            if (rtt_samples[i] > rtt_max) rtt_max = rtt_samples[i];
-        }
-        double var_sum = 0.0;
-        for (int i = 0; i < sample_count; i++) {
-            double d = rtt_samples[i] - rtt_avg;
-            var_sum += d * d;
-        }
-        jitter = sqrt(var_sum / sample_count); // stddev of RTT, as a jitter proxy
-    }
-
+    rtt_stats_t rtt = rtt_stats(rtt_samples, sample_count);
     ESP_LOGI(TAG, "STUN probe done: sent=%" PRIu32 " received=%" PRIu32 " loss=%.2f%% "
                   "out_of_order=%" PRIu32 " (%.2f%%)",
              sent, received, loss_pct, out_of_order, ooo_pct);
     if (sample_count) {
         ESP_LOGI(TAG, "STUN RTT: min=%.1fms avg=%.1fms max=%.1fms jitter(stddev)=%.1fms",
-                 rtt_min, rtt_avg, rtt_max, jitter);
+                 rtt.min, rtt.avg, rtt.max, rtt.jitter);
     } else {
         ESP_LOGW(TAG, "STUN probe: no replies received at all");
     }
 
     if (out) {
         *out = (netdiag_stun_result_t){
-            .ran = true,
             .sent = sent,
             .received = received,
             .out_of_order = out_of_order,
             .loss_pct = (float)loss_pct,
             .ooo_pct = (float)ooo_pct,
-            .rtt_min_ms = (float)rtt_min,
-            .rtt_avg_ms = (float)rtt_avg,
-            .rtt_max_ms = (float)rtt_max,
-            .jitter_ms = (float)jitter,
+            .rtt_min_ms = (float)rtt.min,
+            .rtt_avg_ms = (float)rtt.avg,
+            .rtt_max_ms = (float)rtt.max,
+            .jitter_ms = (float)rtt.jitter,
         };
     }
 

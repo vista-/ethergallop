@@ -26,6 +26,7 @@ typedef struct {
     uint8_t btc_priority1;
     int64_t path_delay_ns;
     int64_t local_ptp_time_ns;
+    uint32_t address_id; // S3 observation context
     ptp_probe_state_t state;
     int32_t status_code;
     bool sample_valid;

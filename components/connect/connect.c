@@ -26,7 +26,6 @@
 
 static const char *TAG = "connect";
 static EventGroupHandle_t s_evt;
-#define BIT_GOT_IP BIT0
 #define BIT_LINK_UP BIT1
 
 /* ============================================================
@@ -36,7 +35,6 @@ static EventGroupHandle_t s_evt;
 typedef struct {
     connect_event_cb_t cb;
     void *ctx;
-    bool used;
 } cb_slot_t;
 
 static cb_slot_t s_cbs[MAX_CONNECT_CBS];
@@ -49,7 +47,7 @@ static portMUX_TYPE s_operation_mux = portMUX_INITIALIZER_UNLOCKED;
 typedef enum { CONNECT_OP_NONE, CONNECT_OP_LINK_ON, CONNECT_OP_LINK_OFF, CONNECT_OP_ADDRESS_FLUSH } connect_op_t;
 static connect_op_t s_operation;
 static connect_dhcp_detail_t s_dhcp_detail;
-static portMUX_TYPE s_dhcp_detail_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_state_mux = portMUX_INITIALIZER_UNLOCKED;
 static connect_ipv6_detail_t s_ipv6_detail;
 static TickType_t s_ra_expiry_tick;
 static netif_ext_callback_t s_ipv6_callback;
@@ -92,7 +90,7 @@ static void refresh_ipv6_router_and_dns(void)
     bool have_dns = esp_netif_tcpip_exec(read_ipv6_dns, &dns) == ESP_OK;
     TickType_t now = xTaskGetTickCount();
     bool changed = false;
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    portENTER_CRITICAL(&s_state_mux);
     if (s_link_up && have_dns) {
         changed = strcmp(s_ipv6_detail.dns_main, dns.main) != 0 ||
                   strcmp(s_ipv6_detail.dns_backup, dns.backup) != 0;
@@ -105,38 +103,35 @@ static void refresh_ipv6_router_and_dns(void)
         s_ipv6_detail.ra_router_lifetime_s = 0;
         changed = true;
     }
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    portEXIT_CRITICAL(&s_state_mux);
     if (changed) dispatch_event(CONNECT_EVENT_IPV6_CHANGED);
-}
-
-const connect_dhcp_detail_t *connect_get_dhcp_detail(void)
-{
-    return &s_dhcp_detail;
 }
 
 void connect_copy_dhcp_detail(connect_dhcp_detail_t *detail)
 {
-    if (!detail) return;
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
-    *detail = s_dhcp_detail;
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    connect_snapshot(detail, NULL);
 }
 
-void connect_copy_ipv6_detail(connect_ipv6_detail_t *detail)
+static uint32_t s_link_id, s_ipv4_id, s_ipv6_id;
+
+static uint32_t next_id(uint32_t id)
 {
-    if (!detail) return;
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
-    *detail = s_ipv6_detail;
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    return id == UINT32_MAX ? 1 : id + 1;
 }
 
-void connect_copy_report_state(bool *link_up, bool *have_ip, connect_dhcp_detail_t *detail)
+connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_detail_t *ipv6)
 {
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
-    if (link_up) *link_up = s_link_up;
-    if (have_ip) *have_ip = s_have_ip;
-    if (detail) *detail = s_dhcp_detail;
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    portENTER_CRITICAL(&s_state_mux);
+    connect_context_t context = {
+        .enabled = s_eth_enabled,
+        .link_id = s_link_up ? s_link_id : 0,
+        .ipv4_id = s_link_up && s_have_ip ? s_ipv4_id : 0,
+        .ipv6_id = s_link_up && s_ipv6_detail.global_valid ? s_ipv6_id : 0,
+    };
+    if (lease) *lease = s_dhcp_detail;
+    if (ipv6) *ipv6 = s_ipv6_detail;
+    portEXIT_CRITICAL(&s_state_mux);
+    return context;
 }
 
 /* ============================================================
@@ -164,36 +159,46 @@ static esp_pm_lock_handle_t s_pm_lock;
 
 static void dispatch_event(connect_event_t event)
 {
-    for (int i = 0; i < MAX_CONNECT_CBS; i++) {
-        if (s_cbs[i].used) s_cbs[i].cb(event, s_cbs[i].ctx);
+    cb_slot_t listeners[MAX_CONNECT_CBS];
+    portENTER_CRITICAL(&s_state_mux);
+    memcpy(listeners, s_cbs, sizeof(listeners));
+    portEXIT_CRITICAL(&s_state_mux);
+    for (unsigned i = 0; i < MAX_CONNECT_CBS; ++i) {
+        if (listeners[i].cb) listeners[i].cb(event, listeners[i].ctx);
     }
 }
 
 esp_err_t connect_register_event_cb(connect_event_cb_t cb, void *ctx)
 {
-    for (int i = 0; i < MAX_CONNECT_CBS; i++) {
-        if (!s_cbs[i].used) {
-            s_cbs[i].cb = cb;
-            s_cbs[i].ctx = ctx;
-            s_cbs[i].used = true;
-            // Replay current state so a late-registering subscriber
-            // doesn't miss a transition that already happened.
-            bool link_up;
-            bool have_ip;
-            bool have_ip6;
-            portENTER_CRITICAL(&s_dhcp_detail_mux);
-            link_up = s_link_up;
-            have_ip = s_have_ip;
-            have_ip6 = s_ipv6_detail.global_valid;
-            portEXIT_CRITICAL(&s_dhcp_detail_mux);
-            if (link_up) cb(CONNECT_EVENT_LINK_UP, ctx);
-            if (have_ip) cb(CONNECT_EVENT_GOT_IP, ctx);
-            if (have_ip6) cb(CONNECT_EVENT_GOT_IP6, ctx);
-            return ESP_OK;
-        }
+    if (!cb) return ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&s_state_mux);
+    unsigned i = 0;
+    while (i < MAX_CONNECT_CBS && s_cbs[i].cb) ++i;
+    if (i == MAX_CONNECT_CBS) {
+        portEXIT_CRITICAL(&s_state_mux);
+        return ESP_ERR_NO_MEM;
     }
-    ESP_LOGE(TAG, "connect_register_event_cb: registry full (max %d)", MAX_CONNECT_CBS);
-    return ESP_ERR_NO_MEM;
+    s_cbs[i] = (cb_slot_t){ .cb = cb, .ctx = ctx };
+    bool link = s_link_up, ipv4 = s_have_ip, ipv6 = s_ipv6_detail.global_valid;
+    portEXIT_CRITICAL(&s_state_mux);
+
+    // Events can repeat during registration. Replay without holding the state lock.
+    if (link) cb(CONNECT_EVENT_LINK_UP, ctx);
+    if (ipv4) cb(CONNECT_EVENT_GOT_IP, ctx);
+    if (ipv6) cb(CONNECT_EVENT_GOT_IP6, ctx);
+    return ESP_OK;
+}
+
+static void clear_lease_locked(void)
+{
+    s_have_ip = false;
+    memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
+}
+
+static void clear_addresses_locked(void)
+{
+    clear_lease_locked();
+    reset_ipv6_state_locked();
 }
 
 /* ============================================================
@@ -215,16 +220,12 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
         // would still be sitting there when lwip_dhcp_on_extra_option()
         // starts appending the new ones on top.
         bool changed;
-        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        portENTER_CRITICAL(&s_state_mux);
         changed = !s_link_up;
+        if (changed) s_link_id = next_id(s_link_id);
         s_link_up = true;
-        s_have_ip = false;
-        s_dhcp_detail.valid = false;
-        s_dhcp_detail.num_raw_options = 0;
-        s_dhcp_detail.capport_option_present = false;
-        s_dhcp_detail.capport_option_captive = false;
-        reset_ipv6_state_locked();
-        portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        clear_addresses_locked();
+        portEXIT_CRITICAL(&s_state_mux);
         xEventGroupSetBits(s_evt, BIT_LINK_UP);
         // The ESP-IDF Ethernet glue raises the netif before this event;
         // create the link-local address on every link-up, including reconnects.
@@ -242,14 +243,12 @@ static void eth_event_handler(void *arg, esp_event_base_t base, int32_t id, void
     } else if (id == ETHERNET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "Link DOWN");
         bool changed;
-        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        portENTER_CRITICAL(&s_state_mux);
         changed = s_link_up || s_have_ip || s_dhcp_detail.valid;
         s_link_up = false;
-        s_have_ip = false; // addressing is no longer considered valid once the link drops
-        memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
-        reset_ipv6_state_locked();
-        portEXIT_CRITICAL(&s_dhcp_detail_mux);
-        xEventGroupClearBits(s_evt, BIT_GOT_IP | BIT_LINK_UP);
+        clear_addresses_locked();
+        portEXIT_CRITICAL(&s_state_mux);
+        xEventGroupClearBits(s_evt, BIT_LINK_UP);
 #if CONFIG_IDF_TARGET_ESP32P4
         esp_pm_lock_release(s_pm_lock);
 #endif
@@ -288,13 +287,13 @@ void lwip_dhcp_on_extra_option(struct dhcp *dhcp, uint8_t state, uint8_t option,
         capport_captive = !is_unrestricted;
     }
 
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    portENTER_CRITICAL(&s_state_mux);
     if (option == 114) {
         s_dhcp_detail.capport_option_present = true;
         if (capport_captive) s_dhcp_detail.capport_option_captive = true;
     }
     if (s_dhcp_detail.num_raw_options >= CONNECT_DHCP_MAX_OPTIONS) {
-        portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        portEXIT_CRITICAL(&s_state_mux);
         return;
     }
 
@@ -302,7 +301,7 @@ void lwip_dhcp_on_extra_option(struct dhcp *dhcp, uint8_t state, uint8_t option,
     entry->code = option;
     entry->len = len; // original on-wire length, even if the copy below is truncated
     memcpy(entry->value, value, copy_len);
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    portEXIT_CRITICAL(&s_state_mux);
 }
 
 static void ipv6_netif_callback(struct netif *netif, netif_nsc_reason_t reason,
@@ -363,16 +362,17 @@ static void ipv6_address_event_handler(void *arg, esp_event_base_t base, int32_t
 
     bool global_changed = false;
     bool link_local_changed = false;
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    portENTER_CRITICAL(&s_state_mux);
     if (s_link_up) {
         global_changed = strcmp(global, s_ipv6_detail.global_addr) != 0;
+        if (global_changed && global[0]) s_ipv6_id = next_id(s_ipv6_id);
         link_local_changed = strcmp(link_local, s_ipv6_detail.link_local_addr) != 0;
         memcpy(s_ipv6_detail.global_addr, global, sizeof(global));
         memcpy(s_ipv6_detail.link_local_addr, link_local, sizeof(link_local));
         s_ipv6_detail.global_valid = global[0] != '\0';
         s_ipv6_detail.link_local_valid = link_local[0] != '\0';
     }
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    portEXIT_CRITICAL(&s_state_mux);
 
     if (global_changed) {
         dispatch_event(global[0] ? CONNECT_EVENT_GOT_IP6 : CONNECT_EVENT_IP6_LOST);
@@ -381,11 +381,35 @@ static void ipv6_address_event_handler(void *arg, esp_event_base_t base, int32_t
     }
 }
 
+static esp_err_t read_lease_timers(void *arg)
+{
+    connect_dhcp_detail_t *detail = arg;
+    struct netif *netif = esp_netif_get_netif_impl(s_eth_netif);
+    struct dhcp *dhcp = netif ? netif_dhcp_data(netif) : NULL;
+    if (dhcp) {
+        detail->lease_time_s = dhcp->offered_t0_lease;
+        detail->renew_time_s = dhcp->offered_t1_renew;
+        detail->rebind_time_s = dhcp->offered_t2_rebind;
+    }
+    return ESP_OK;
+}
+
+static void publish_address_cleared(bool force)
+{
+    portENTER_CRITICAL(&s_state_mux);
+    bool had_lease = s_have_ip;
+    if (had_lease || force) clear_lease_locked();
+    portEXIT_CRITICAL(&s_state_mux);
+    if (had_lease || force) dispatch_event(CONNECT_EVENT_IP_LOST);
+}
+
 static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
 {
-    if (id == IP_EVENT_ETH_GOT_IP) {
-        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-
+    ip_event_got_ip_t *event = event_data;
+    if (!event || event->esp_netif != s_eth_netif) return;
+    if (id == IP_EVENT_ETH_LOST_IP) {
+        publish_address_cleared(false);
+    } else if (id == IP_EVENT_ETH_GOT_IP) {
         connect_dhcp_detail_t detail = { .valid = true };
         esp_ip4addr_ntoa(&event->ip_info.ip, detail.ip, sizeof(detail.ip));
         esp_ip4addr_ntoa(&event->ip_info.gw, detail.gateway, sizeof(detail.gateway));
@@ -401,31 +425,21 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             esp_ip4addr_ntoa(&dns.ip.u_addr.ip4, detail.dns_backup, sizeof(detail.dns_backup));
         }
 
-        // CAVEAT: lease/renew/rebind timers (DHCP options 51/58/59)
-        // aren't exposed via esp_netif's public API at all -- this
-        // reaches into lwIP's own struct dhcp via the underlying
-        // struct netif*. Field names (offered_t0_lease/t1_renew/
-        // t2_rebind) confirmed against espressif/esp-lwip (this
-        // project's actual lwIP fork), but not against the exact
-        // pinned IDF version -- re-check lwip/dhcp.h if a future IDF
-        // bump changes them; fields left at 0 costs nothing if so.
-        struct netif *lwip_netif = esp_netif_get_netif_impl(event->esp_netif);
-        struct dhcp *dhcp = lwip_netif ? netif_dhcp_data(lwip_netif) : NULL;
-        if (dhcp) {
-            detail.lease_time_s = dhcp->offered_t0_lease;
-            detail.renew_time_s = dhcp->offered_t1_renew;
-            detail.rebind_time_s = dhcp->offered_t2_rebind;
-        }
+        // ESP-NETIF does not expose the three DHCP timers.
+        esp_err_t timer_err = esp_netif_tcpip_exec(read_lease_timers, &detail);
+        if (timer_err != ESP_OK) ESP_LOGW(TAG, "Reading DHCP timers failed: %s", esp_err_to_name(timer_err));
 
-        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        portENTER_CRITICAL(&s_state_mux);
         // Preserve options captured by lwIP while the DHCP packet was parsed.
         detail.capport_option_present = s_dhcp_detail.capport_option_present;
         detail.capport_option_captive = s_dhcp_detail.capport_option_captive;
         detail.num_raw_options = s_dhcp_detail.num_raw_options;
         memcpy(detail.raw_options, s_dhcp_detail.raw_options, sizeof(detail.raw_options));
+        if (!s_have_ip || strcmp(detail.ip, s_dhcp_detail.ip) != 0)
+            s_ipv4_id = next_id(s_ipv4_id);
         s_dhcp_detail = detail;
         s_have_ip = true;
-        portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        portEXIT_CRITICAL(&s_state_mux);
         ESP_LOGI(TAG, "DHCPv4 lease: IP=%s GW=%s MASK=%s DNS=%s/%s "
                       "lease=%" PRIu32 "s renew=%" PRIu32 "s rebind=%" PRIu32 "s (%u raw options captured)",
                  detail.ip, detail.gateway, detail.netmask,
@@ -433,7 +447,6 @@ static void ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
                  detail.dns_backup[0] ? detail.dns_backup : "(none)",
                  detail.lease_time_s, detail.renew_time_s, detail.rebind_time_s,
                  detail.num_raw_options);
-        xEventGroupSetBits(s_evt, BIT_GOT_IP);
         dispatch_event(CONNECT_EVENT_GOT_IP);
     }
 }
@@ -505,9 +518,9 @@ static void ra_task(void *arg)
         uint16_t lifetime = ntohs(ra.router_lifetime);
         const char *router = lifetime ? addrstr : "";
         bool changed;
-        portENTER_CRITICAL(&s_dhcp_detail_mux);
+        portENTER_CRITICAL(&s_state_mux);
         if (!s_link_up) {
-            portEXIT_CRITICAL(&s_dhcp_detail_mux);
+            portEXIT_CRITICAL(&s_state_mux);
             continue;
         }
         changed = !s_ipv6_detail.ra_seen || s_ipv6_detail.ra_managed != m_bit ||
@@ -522,7 +535,7 @@ static void ra_task(void *arg)
         s_ipv6_detail.ra_router_scope_id = lifetime ? ifindex : 0;
         strlcpy(s_ipv6_detail.ra_router, router, sizeof(s_ipv6_detail.ra_router));
         s_ra_expiry_tick = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)lifetime * 1000U);
-        portEXIT_CRITICAL(&s_dhcp_detail_mux);
+        portEXIT_CRITICAL(&s_state_mux);
         if (changed) dispatch_event(CONNECT_EVENT_IPV6_CHANGED);
     }
 }
@@ -537,9 +550,9 @@ static esp_err_t start_ipv6(void *ctx)
 
 #if CONFIG_LWIP_IPV6_DHCP6
     if (dhcp6_enable_stateless(netif) != ERR_OK) return ESP_FAIL;
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    portENTER_CRITICAL(&s_state_mux);
     s_ipv6_detail.dhcp6_enabled = true;
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    portEXIT_CRITICAL(&s_state_mux);
 #endif
     netif_add_ext_callback(&s_ipv6_callback, ipv6_netif_callback);
     return ESP_OK;
@@ -550,9 +563,9 @@ static esp_err_t stop_ipv6(void *ctx)
     netif_remove_ext_callback(&s_ipv6_callback);
 #if CONFIG_LWIP_IPV6_DHCP6
     dhcp6_cleanup(esp_netif_get_netif_impl(s_eth_netif));
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    portENTER_CRITICAL(&s_state_mux);
     s_ipv6_detail.dhcp6_enabled = false;
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    portEXIT_CRITICAL(&s_state_mux);
 #endif
     return ESP_OK;
 }
@@ -585,9 +598,11 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
 
     err = esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler, NULL);
     if (err != ESP_OK) goto unregister_eth;
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, ip_event_handler, NULL);
+    if (err != ESP_OK) goto unregister_ipv4;
     err = esp_event_handler_register(CONNECT_IPV6_EVENT, IPV6_ADDRESSES_CHANGED,
                                      ipv6_address_event_handler, NULL);
-    if (err != ESP_OK) goto unregister_ipv4;
+    if (err != ESP_OK) goto unregister_loss;
 
     err = esp_netif_tcpip_exec(start_ipv6, NULL);
     if (err != ESP_OK) goto unregister_ipv6;
@@ -604,13 +619,17 @@ esp_err_t connect_start(esp_eth_handle_t eth_handle)
         goto cleanup_ipv6;
     }
 
+    portENTER_CRITICAL(&s_state_mux);
     s_eth_enabled = true;
+    portEXIT_CRITICAL(&s_state_mux);
     return ESP_OK;
 
 cleanup_ipv6:
     esp_netif_tcpip_exec(stop_ipv6, NULL);
 unregister_ipv6:
     esp_event_handler_unregister(CONNECT_IPV6_EVENT, IPV6_ADDRESSES_CHANGED, ipv6_address_event_handler);
+unregister_loss:
+    esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_LOST_IP, ip_event_handler);
 unregister_ipv4:
     esp_event_handler_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, ip_event_handler);
 unregister_eth:
@@ -644,22 +663,12 @@ static void operation_end(connect_op_t operation)
     portEXIT_CRITICAL(&s_operation_mux);
 }
 
-static void publish_address_cleared(void)
-{
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
-    s_have_ip = false;
-    memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
-    xEventGroupClearBits(s_evt, BIT_GOT_IP);
-    dispatch_event(CONNECT_EVENT_IP_LOST);
-}
-
 esp_err_t connect_set_link(bool enabled)
 {
     if (!s_eth_handle || !s_eth_netif) return ESP_ERR_INVALID_STATE;
     connect_op_t operation = enabled ? CONNECT_OP_LINK_ON : CONNECT_OP_LINK_OFF;
     if (!operation_begin(operation)) return ESP_ERR_INVALID_STATE;
-    if (enabled == s_eth_enabled) {
+    if (enabled == connect_snapshot(NULL, NULL).enabled) {
         operation_end(operation);
         return ESP_OK;
     }
@@ -669,22 +678,22 @@ esp_err_t connect_set_link(bool enabled)
         operation_end(operation);
         return err;
     }
+    portENTER_CRITICAL(&s_state_mux);
     s_eth_enabled = enabled;
-
+    bool changed = false;
     if (!enabled) {
-        bool changed;
-        portENTER_CRITICAL(&s_dhcp_detail_mux);
         changed = s_link_up || s_have_ip || s_dhcp_detail.valid;
         s_link_up = false;
-        s_have_ip = false;
-        memset(&s_dhcp_detail, 0, sizeof(s_dhcp_detail));
-        reset_ipv6_state_locked();
-        portEXIT_CRITICAL(&s_dhcp_detail_mux);
-        xEventGroupClearBits(s_evt, BIT_GOT_IP | BIT_LINK_UP);
+        clear_addresses_locked();
+    }
+    portEXIT_CRITICAL(&s_state_mux);
+    if (!enabled) {
+        xEventGroupClearBits(s_evt, BIT_LINK_UP);
         if (changed) dispatch_event(CONNECT_EVENT_LINK_DOWN);
         dispatch_event(CONNECT_EVENT_IP6_LOST);
         // stop may not generate DISCONNECTED if carrier was already absent.
     }
+    dispatch_event(CONNECT_EVENT_ENABLED_CHANGED);
     // Carrier may arrive later or remain absent indefinitely.
     operation_end(operation);
     return ESP_OK;
@@ -709,9 +718,9 @@ esp_err_t connect_flush_addresses(void)
 {
     if (!s_eth_netif) return ESP_ERR_INVALID_STATE;
     bool link_up;
-    portENTER_CRITICAL(&s_dhcp_detail_mux);
+    portENTER_CRITICAL(&s_state_mux);
     link_up = s_link_up;
-    portEXIT_CRITICAL(&s_dhcp_detail_mux);
+    portEXIT_CRITICAL(&s_state_mux);
     if (!link_up) return ESP_ERR_INVALID_STATE;
     if (!operation_begin(CONNECT_OP_ADDRESS_FLUSH)) return ESP_ERR_INVALID_STATE;
 
@@ -720,16 +729,10 @@ esp_err_t connect_flush_addresses(void)
     if (err == ESP_OK || err == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
         esp_netif_ip_info_t empty = {0};
         err = esp_netif_set_ip_info(s_eth_netif, &empty);
-        publish_address_cleared();
+        publish_address_cleared(true);
         esp_err_t restart_err = esp_netif_dhcpc_start(s_eth_netif);
         if (err == ESP_OK) err = restart_err;
     }
     operation_end(CONNECT_OP_ADDRESS_FLUSH);
     return err != ESP_OK ? err : ipv6_err;
-}
-
-esp_err_t connect_wait_for_ip(TickType_t timeout)
-{
-    EventBits_t bits = xEventGroupWaitBits(s_evt, BIT_GOT_IP, pdFALSE, pdTRUE, timeout);
-    return (bits & BIT_GOT_IP) ? ESP_OK : ESP_ERR_TIMEOUT;
 }

@@ -5,7 +5,7 @@
       "name": "default",
       "displayName": "EtherGallop v0.67-YB (ESP32-S3)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/v067-yb",
+      "binaryDir": "build/v067-yb",
       "cacheVariables": {
         "IDF_TARGET": "esp32s3",
         "SDKCONFIG": "${sourceDir}/build/v067-yb/sdkconfig",
@@ -14,13 +14,14 @@
     },
     {
       "name": "v0.67-YB",
-      "inherits": "default"
+      "inherits": "default",
+      "binaryDir": "build/v067-yb"
     },
     {
       "name": "dev-ws-s3-eth",
       "displayName": "dev-WS-S3-ETH (ESP32-S3)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/dev-ws-s3-eth",
+      "binaryDir": "build/dev-ws-s3-eth",
       "cacheVariables": {
         "IDF_TARGET": "esp32s3",
         "SDKCONFIG": "${sourceDir}/build/dev-ws-s3-eth/sdkconfig",
@@ -31,7 +32,7 @@
       "name": "dev-ws-p4-eth",
       "displayName": "dev-WS-P4-ETH (ESP32-P4)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/dev-ws-p4-eth",
+      "binaryDir": "build/dev-ws-p4-eth",
       "cacheVariables": {
         "IDF_TARGET": "esp32p4",
         "SDKCONFIG": "${sourceDir}/build/dev-ws-p4-eth/sdkconfig",

@@ -26,26 +26,19 @@
 
 #include "icmp_proto.h"
 #include "pmtud.h"
+#include "mtu_search.h"
+#include "probe_packet.h"
+#include "lwip/inet_chksum.h"
 
 static const char *TAG = "netdiag/pmtud";
 
 #define PMTUD_TARGET_HOST       "1.1.1.1"
-#define PMTUD_MIN_MTU           68U
 #define PMTUD_MAX_MTU           1500U
 #define PMTUD_IP_HEADER_LEN     20U
 #define PMTUD_TIMEOUT_MS        600U
-#define PMTUD_MAX_PROBES        12U
 #define PMTUD_TIMEOUT_RETRIES   2U
 #define PMTUD_TTL               64U
 #define PMTUD_MAGIC             UINT32_C(0x504d5455)
-
-typedef enum {
-    PROBE_OK,
-    PROBE_TOO_BIG,
-    PROBE_IGNORE,
-    PROBE_TIMEOUT,
-    PROBE_SEND_ERROR,
-} probe_result_t;
 
 typedef struct {
     uint8_t version_ihl;
@@ -67,7 +60,6 @@ typedef struct {
 
 typedef struct probe_context probe_context_t;
 typedef struct raw_pcb raw_pcb_t;
-typedef probe_result_t (*probe_fn_t)(void *ctx, uint16_t size, uint16_t *hint);
 
 struct probe_context {
     raw_pcb_t *pcb;
@@ -94,20 +86,6 @@ typedef struct {
     int error;
 } send_command_t;
 
-static uint16_t checksum(const void *data, size_t len)
-{
-    const uint8_t *bytes = data;
-    uint32_t sum = 0;
-    while (len >= 2) {
-        sum += ((uint16_t)bytes[0] << 8) | bytes[1];
-        bytes += 2;
-        len -= 2;
-    }
-    if (len != 0) sum += (uint16_t)bytes[0] << 8;
-    while (sum >> 16) sum = (sum & 0xffffU) + (sum >> 16);
-    return (uint16_t)~sum;
-}
-
 static bool build_probe_packet(uint8_t *packet, size_t capacity, size_t *packet_len,
                                uint32_t src_addr, uint32_t dst_addr, uint16_t size,
                                uint16_t ip_id, uint16_t sequence)
@@ -125,7 +103,7 @@ static bool build_probe_packet(uint8_t *packet, size_t capacity, size_t *packet_
     ip->protocol = IP_PROTO_ICMP;
     ip->src = src_addr;
     ip->dst = dst_addr;
-    ip->checksum = htons(checksum(ip, sizeof(*ip)));
+    ip->checksum = inet_chksum(ip, sizeof(*ip));
 
     uint8_t *icmp = packet + PMTUD_IP_HEADER_LEN;
     icmp[0] = ICMP_TYPE_ECHO_REQUEST;
@@ -136,7 +114,7 @@ static bool build_probe_packet(uint8_t *packet, size_t capacity, size_t *packet_
     memcpy(icmp + 6, &wire_seq, sizeof(wire_seq));
     probe_payload_t payload = { .magic = htonl(PMTUD_MAGIC), .size = htonl(size) };
     memcpy(icmp + 8, &payload, sizeof(payload));
-    uint16_t icmp_sum = htons(checksum(icmp, size - PMTUD_IP_HEADER_LEN));
+    uint16_t icmp_sum = inet_chksum(icmp, size - PMTUD_IP_HEADER_LEN);
     memcpy(icmp + 2, &icmp_sum, sizeof(icmp_sum));
     *packet_len = size;
     return true;
@@ -155,10 +133,10 @@ static probe_result_t parse_icmp_packet(const uint8_t *packet, size_t packet_len
     if ((outer->version_ihl >> 4) != 4 || outer_hdr_len < sizeof(*outer) ||
         outer_hdr_len > packet_len || outer_len < outer_hdr_len + sizeof(icmp_echo_hdr_t) ||
         outer_len > packet_len || outer->protocol != IP_PROTO_ICMP ||
-        outer->dst != local_addr || checksum(packet, outer_hdr_len) != 0) return PROBE_IGNORE;
+        outer->dst != local_addr || inet_chksum(packet, outer_hdr_len) != 0) return PROBE_IGNORE;
     const uint8_t *icmp = packet + outer_hdr_len;
     size_t len = outer_len - outer_hdr_len;
-    if (checksum(icmp, len) != 0) return PROBE_IGNORE;
+    if (inet_chksum(icmp, len) != 0) return PROBE_IGNORE;
 
     if (icmp[0] == ICMP_TYPE_ECHO_REPLY && icmp[1] == 0 &&
         outer->src == target_addr) {
@@ -184,7 +162,7 @@ static probe_result_t parse_icmp_packet(const uint8_t *packet, size_t packet_len
         len < sizeof(icmp_frag_needed_hdr_t) + quoted_hdr_len + sizeof(icmp_echo_hdr_t) ||
         quoted->protocol != IP_PROTO_ICMP || quoted->src != local_addr || quoted->dst != target_addr ||
         ntohs(quoted->id) != ip_id || (ntohs(quoted->offset) & 0x4000U) == 0 ||
-        checksum(quoted, quoted_hdr_len) != 0) return PROBE_IGNORE;
+        inet_chksum(quoted, quoted_hdr_len) != 0) return PROBE_IGNORE;
 
     uint16_t quoted_len = ntohs(quoted->total_len);
     if (quoted_len != expected_size || quoted_len < quoted_hdr_len + sizeof(icmp_echo_hdr_t))
@@ -200,47 +178,6 @@ static probe_result_t parse_icmp_packet(const uint8_t *packet, size_t packet_len
     const icmp_frag_needed_hdr_t *frag = (const icmp_frag_needed_hdr_t *)icmp;
     if (mtu) *mtu = ntohs(frag->next_hop_mtu);
     return PROBE_TOO_BIG;
-}
-
-static bool discover_with_probe(probe_fn_t probe, void *ctx, uint16_t max_mtu,
-                                uint16_t *found_mtu)
-{
-    if (max_mtu < PMTUD_MIN_MTU) return false;
-    uint16_t hint = 0;
-    probe_result_t floor = probe(ctx, PMTUD_MIN_MTU, &hint);
-    if (floor != PROBE_OK) return false;
-
-    if (max_mtu == PMTUD_MIN_MTU) {
-        *found_mtu = PMTUD_MIN_MTU;
-        return true;
-    }
-    probe_result_t ceiling = probe(ctx, max_mtu, &hint);
-    if (ceiling == PROBE_OK) {
-        *found_mtu = max_mtu;
-        return true;
-    }
-    if (ceiling != PROBE_TOO_BIG) return false; /* Silence is not evidence. */
-
-    uint16_t low = PMTUD_MIN_MTU;
-    uint16_t high = max_mtu; /* Exclusive failing bound established by this response. */
-    if (hint >= PMTUD_MIN_MTU && hint < high) high = (uint16_t)(hint + 1);
-
-    for (unsigned i = 0; i < PMTUD_MAX_PROBES && high > low + 1U; ++i) {
-        uint16_t candidate = (uint16_t)(low + (high - low) / 2);
-        hint = 0;
-        probe_result_t r = probe(ctx, candidate, &hint);
-        if (r == PROBE_OK) {
-            low = candidate;
-        } else if (r == PROBE_TOO_BIG) {
-            high = candidate;
-            if (hint >= PMTUD_MIN_MTU && hint < high) high = (uint16_t)(hint + 1);
-        } else {
-            return false;
-        }
-    }
-    if (high != (uint16_t)(low + 1)) return false;
-    *found_mtu = low;
-    return true;
 }
 
 static u8_t raw_receive(void *arg, raw_pcb_t *pcb, struct pbuf *p, const ip_addr_t *src)
@@ -446,28 +383,15 @@ done:
 /* IPv6 routers never fragment packets. Success requires a correlated Echo Reply;
  * a smaller bound requires a correlated Packet Too Big quoting this probe.
  * Silence is inconclusive and always fails closed. */
-static uint16_t read_u16_be(const uint8_t *b)
-{
-    return (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
-}
-
 static bool icmp6_for_probe(const uint8_t *packet, size_t length, uint16_t id,
                             uint16_t seq, const struct in6_addr *target,
                             const struct sockaddr_in6 *from,
                             bool *too_big, uint16_t *mtu)
 {
     size_t off = 0;
-    uint8_t next = IPPROTO_ICMPV6;
-    if (length >= 40 && (packet[0] >> 4) == 6) {
-        next = packet[6]; off = 40;
-        while (next == 0 || next == 43 || next == 60 || next == 44) {
-            if (off + 8 > length) return false;
-            size_t ext_len = next == 44 ? 8 : ((size_t)packet[off + 1] + 1) * 8;
-            if (ext_len > length - off) return false;
-            next = packet[off]; off += ext_len;
-        }
-    }
-    if (next != IPPROTO_ICMPV6 || off + 8 > length) return false;
+    if (length >= 40 && (packet[0] >> 4) == 6 &&
+        !icmp6_offset(packet, length, &off)) return false;
+    if (length - off < 8) return false;
     const uint8_t *icmp = packet + off;
     if (icmp[0] == 129 && read_u16_be(icmp + 4) == id && read_u16_be(icmp + 6) == seq &&
         memcmp(&from->sin6_addr, target, sizeof(*target)) == 0 && off + 12 <= length) {
@@ -481,14 +405,8 @@ static bool icmp6_for_probe(const uint8_t *packet, size_t length, uint16_t id,
     const uint8_t *quoted = icmp + 8;
     size_t qlen = length - off - 8;
     if ((quoted[0] >> 4) != 6 || memcmp(quoted + 24, target, sizeof(*target)) != 0) return false;
-    uint8_t qnext = quoted[6]; size_t qoff = 40;
-    while (qnext == 0 || qnext == 43 || qnext == 60 || qnext == 44) {
-        if (qoff + 8 > qlen) return false;
-        size_t ext_len = qnext == 44 ? 8 : ((size_t)quoted[qoff + 1] + 1) * 8;
-        if (ext_len > qlen - qoff) return false;
-        qnext = quoted[qoff]; qoff += ext_len;
-    }
-    if (qnext != IPPROTO_ICMPV6 || qoff + 8 > qlen || quoted[qoff] != 128 ||
+    size_t qoff;
+    if (!icmp6_offset(quoted, qlen, &qoff) || quoted[qoff] != 128 ||
         read_u16_be(quoted + qoff + 4) != id || read_u16_be(quoted + qoff + 6) != seq || advertised > UINT16_MAX)
         return false;
     *too_big = true; *mtu = (uint16_t)advertised; return true;

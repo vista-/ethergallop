@@ -14,6 +14,7 @@ extern "C" {
 #define LLDP_NEIGHBOR_PORT_DESC_MAX 63
 
 typedef struct {
+    uint32_t link_id;
     bool valid;
     uint16_t ttl_s;
     char system_name[LLDP_NEIGHBOR_SYSTEM_NAME_MAX + 1];

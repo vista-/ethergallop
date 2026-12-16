@@ -1,0 +1,3 @@
+# Keep pristine upstream and generator output byte-for-byte.
+nanopb/* whitespace=-trailing-space
+generated/report.pb.c whitespace=-blank-at-eof

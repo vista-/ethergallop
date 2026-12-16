@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(DEPENDENCIES_LOCK dependencies.lock.${IDF_TARGET})
+if(IDF_TARGET STREQUAL "esp32p4")
+    set(EXCLUDE_COMPONENTS ble_gatt ble_ota capture)
+endif()
 project(ethergallop)
 
 set(firmware_version_header "${CMAKE_CURRENT_BINARY_DIR}/ethergallop_version.h")

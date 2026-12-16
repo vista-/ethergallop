@@ -1,0 +1,126 @@
+// Fixed report sources for the host encoder test.
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "connect.h"
+#include "netdiag.h"
+#include "lldp.h"
+#include "ptp_probe.h"
+#include "route_probe.h"
+#include "report.h"
+#include <sys/socket.h>
+
+static unsigned pass;
+#define connected (pass != 0)
+
+connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_detail_t *ipv6)
+{
+    if (lease) *lease = (connect_dhcp_detail_t){.valid = connected};
+    if (lease && connected) {
+        strcpy(lease->ip, "192.0.2.2");
+        if (pass == 2) {
+            lease->num_raw_options = 16;
+            for (int i = 0; i < 16; ++i)
+                lease->raw_options[i] =
+                    (connect_dhcp_raw_option_t){.code = 224, .len = 36, .value = {1, 0, 255}};
+        }
+    }
+    if (ipv6) {
+        *ipv6 = (connect_ipv6_detail_t){0};
+        if (pass == 2) {
+            ipv6->global_valid = true;
+            strcpy(ipv6->global_addr, "2001:db8::1");
+        }
+    }
+    return (connect_context_t){
+        .enabled = true, .link_id = connected, .ipv4_id = connected ? 11 : 0, .ipv6_id = pass == 2 ? 12 : 0};
+}
+
+void netdiag_copy_family(bool ipv6, netdiag_family_t *out)
+{
+    *out = (netdiag_family_t){.state = NETDIAG_FAMILY_NOT_APPLICABLE};
+    if (pass == 2) {
+        *out = (netdiag_family_t){
+            .address_id = ipv6 ? 12 : 11,
+            .run_id = 3,
+            .started_ms = ipv6 ? 0 : 2600,
+            .state = NETDIAG_FAMILY_COMPLETE,
+            .ping = {{.status = TEST_NO_GATEWAY},
+                     {.status = ipv6 ? TEST_SETUP : TEST_CAPTIVE},
+                     {.status = ipv6 ? TEST_TIMEOUT : TEST_CAPTIVE}},
+            .portal_status = TEST_DONE,
+            .captive_portal = NETDIAG_CAPTIVE_DETECTED,
+            .tcp = {.status = ipv6 ? TEST_DONE : TEST_CAPTIVE, .port = 80},
+            .stun = {.status = TEST_CAPTIVE},
+            .external = {.status = ipv6 ? TEST_DONE : TEST_CAPTIVE, .ipv6 = "2001:db8::2"},
+            .pmtud = {.status = ipv6 ? TEST_IO : TEST_CAPTIVE, .ran = ipv6, .error = ipv6 ? -9 : 0},
+        };
+        return;
+    }
+    if (!connected || ipv6) return;
+    *out = (netdiag_family_t){
+        .address_id = 11,
+        .started_ms = 970,
+        .run_id = 2,
+        .state = NETDIAG_FAMILY_PENDING,
+        .portal_status = TEST_DONE,
+        .captive_portal = NETDIAG_CAPTIVE_NOT_DETECTED,
+        .ping =
+            {
+                {.status = TEST_DONE, .sent = 3, .loss_pct = 100},
+                {.status = TEST_RUNNING},
+                {.status = TEST_DNS},
+            },
+    };
+}
+
+void lldp_copy_neighbor(lldp_neighbor_t *out)
+{
+    *out = (lldp_neighbor_t){.valid = connected,
+                             .link_id = 1,
+                             .system_name = "lab\xff",
+                             .ttl_s = 120,
+                             .pvid_present = true,
+                             .pvid = 2};
+}
+esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
+{
+    *out = (ptp_probe_report_t){.address_id = 11,
+                                .state = PTP_PROBE_ESTIMATING,
+                                .ptp_detected = true,
+                                .timestamp_mode = "software/receive-task",
+                                .offset_valid = true,
+                                .ptp_time_valid = true,
+                                .local_ptp_time_ns = 9007199254740993LL};
+    return ESP_OK;
+}
+bool route_probe_copy_report(route_probe_report_t *out)
+{
+    *out = (route_probe_report_t){.link_id = 1,
+                                  .run_id = pass == 2 ? 4 : 3,
+                                  .hop_count = pass == 2 ? 64 : 1,
+                                  .target = "example.org",
+                                  .family = AF_INET,
+                                  .mode = ROUTE_PROBE_MODE_TRACEROUTE};
+    for (int i = 0; i < out->hop_count; i++) {
+        out->hops[i] = (route_probe_hop_t){.ttl = i + 1, .status = ROUTE_PROBE_TIMEOUT};
+    }
+    return connected;
+}
+
+int main(void)
+{
+    const uint8_t *bytes;
+    assert(!report_encode(REPORT_ALL, "", &bytes));
+    assert(!report_encode(REPORT_IDENTITY, "12345678901234567890123456789012", &bytes));
+    for (pass = 0; pass <= 2; pass++) {
+        for (int section = REPORT_CONNECTION; section < REPORT_COUNT; section++) {
+            size_t n = report_encode(section, "Lab 🔌", &bytes);
+            assert(n);
+            for (size_t i = 0; i < n; i++)
+                printf("%02x", bytes[i]);
+            putchar(10);
+        }
+    }
+}

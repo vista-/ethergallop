@@ -39,6 +39,7 @@ typedef struct {
 
 typedef struct {
     bool valid;
+    uint32_t link_id, run_id;
     bool active;
     route_probe_mode_t mode;
     int family; /* AF_INET or AF_INET6 */
@@ -58,9 +59,6 @@ esp_err_t route_probe_mtr(const char *host);
 esp_err_t route_probe_stop(void);
 bool route_probe_copy_report(route_probe_report_t *report);
 esp_err_t route_probe_register_report_cb(route_probe_report_cb_t cb, void *ctx);
-
-const char *route_probe_mode_name(route_probe_mode_t mode);
-const char *route_probe_status_name(route_probe_status_t status);
 
 #ifdef __cplusplus
 }

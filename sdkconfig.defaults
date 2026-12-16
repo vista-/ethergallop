@@ -22,3 +22,6 @@ CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 # so this lives in the shared defaults, not a per-target file.
 # Keep this enabled in every preset, so option 114 classification is available.
 CONFIG_LWIP_HOOK_DHCP_EXTRA_OPTION_CUSTOM=y
+
+# RA + two PTP sockets + route + six simultaneous pings + two foreground probes.
+CONFIG_LWIP_MAX_SOCKETS=12

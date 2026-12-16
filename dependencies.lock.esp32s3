@@ -1,14 +1,4 @@
 dependencies:
-  espressif/cjson:
-    component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.0'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.7.19~2
   espressif/w5500:
     component_hash: b5f5b466dd0b8f1f2de7ac5b7e4a364e993daf40c999044a54fb545e25be8aba
     dependencies:
@@ -38,8 +28,7 @@ dependencies:
       type: idf
     version: 6.1.0
 direct_dependencies:
-- espressif/cjson
 - espressif/w5500
-manifest_hash: 1a3907f4f51629a6114193d3544c4786b3e91a159f432a32a4d965998e912221
+manifest_hash: 3f16e8e4a47b08429f2f82c19038ad8dd941193e82e76d1a9a5d10a042375236
 target: esp32s3
 version: 3.0.0

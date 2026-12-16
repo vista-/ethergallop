@@ -3,7 +3,6 @@
 #include <stdbool.h>
 #include "esp_err.h"
 #include "esp_eth.h"
-#include "freertos/FreeRTOS.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,28 +20,12 @@ typedef enum {
     CONNECT_EVENT_GOT_IP6,   // IPv6 global address configured
     CONNECT_EVENT_IP6_LOST,  // IPv6 global address removed or link lost
     CONNECT_EVENT_IPV6_CHANGED, // IPv6 link-local address or RA/DNS details changed
+    CONNECT_EVENT_ENABLED_CHANGED,
 } connect_event_t;
 
 typedef void (*connect_event_cb_t)(connect_event_t event, void *ctx);
 
-/**
- * All the DHCPv4 options this project extracts, in one place --
- * first of what's meant to become a family of these: DHCPv6,
- * ICMPv6 RA, and PTP details are all planned to get their own
- * equivalent struct alongside this one (see connect_get_dhcp_detail()
- * below), each populated from wherever that protocol's handling
- * already lives (RA/DHCPv6 in this same component; PTP in
- * ptp_probe). This is just the first one.
- *
- * Beyond the named fields (parsed by lwIP's own DHCP client into
- * its internal struct dhcp), raw_options captures literally every
- * option seen while parsing an Offer/ACK, via lwIP's
- * LWIP_HOOK_DHCP_PARSE_OPTION hook -- including vendor-specific
- * options (43, 224-254) and anything else lwIP itself has no
- * built-in use for. Deliberately NOT deduplicated against the named
- * fields above: option 3 (Router) shows up both as .gateway AND as
- * a raw_options entry, since "show me ALL of them" was the point.
- */
+// Store a bounded copy of each option in wire order, including repeats.
 #define CONNECT_DHCP_MAX_OPTIONS   16 // generous headroom over what any real DHCP server sends
 #define CONNECT_DHCP_MAX_OPT_VALUE 32 // per-option value bytes kept; longer values are truncated (see .len)
 
@@ -88,16 +71,14 @@ typedef struct {
     char ra_router[46];
 } connect_ipv6_detail_t;
 
-/**
- * Returns the most recently obtained DHCPv4 lease's details.
- *
- * ponytail: single writer (ip_event_handler), no lock -- same
- * reasoning as netdiag_get_report() and friends.
- */
-const connect_dhcp_detail_t *connect_get_dhcp_detail(void);
+// IDs are boot-local. Zero denotes the absence of the corresponding context.
+typedef struct {
+    bool enabled;
+    uint32_t link_id, ipv4_id, ipv6_id;
+} connect_context_t;
+
+connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_detail_t *ipv6);
 void connect_copy_dhcp_detail(connect_dhcp_detail_t *detail);
-void connect_copy_ipv6_detail(connect_ipv6_detail_t *detail);
-void connect_copy_report_state(bool *link_up, bool *have_ip, connect_dhcp_detail_t *detail);
 
 /**
  * Registers a callback for link/IP transitions (fixed-size registry,
@@ -146,11 +127,6 @@ esp_err_t connect_set_link(bool enabled);
  * another connectivity operation is pending.
  */
 esp_err_t connect_flush_addresses(void);
-
-/** Blocks until a DHCPv4 lease is obtained, or times out. Optional --
- *  most consumers should prefer connect_register_event_cb() instead,
- *  since that reacts to link flaps too, not just the first lease. */
-esp_err_t connect_wait_for_ip(TickType_t timeout);
 
 #ifdef __cplusplus
 }

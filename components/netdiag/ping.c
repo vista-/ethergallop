@@ -1,7 +1,7 @@
 #include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include <math.h>
+#include "rtt.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -17,6 +17,7 @@ static const char *TAG = "netdiag/ping";
 enum { PROBES = 3 };
 
 struct ping_session {
+    ping_key_t key;
     char label[48];
     double rtt_samples[PROBES];
     int sample_count;
@@ -37,7 +38,7 @@ static void release_session(ping_session_t *ctx)
 
 void ping_collect(ping_session_t *ctx, netdiag_ping_result_t *out)
 {
-    *out = (netdiag_ping_result_t){ .ran = true };
+    *out = (netdiag_ping_result_t){ .status = TEST_TIMEOUT };
     if (!ctx) return;
     TickType_t elapsed = xTaskGetTickCount() - ctx->started;
     TickType_t wait = elapsed < ctx->budget ? ctx->budget - elapsed : 0;
@@ -70,51 +71,34 @@ static void on_ping_end(esp_ping_handle_t hdl, void *args)
 
     double loss_pct = transmitted ? ((double)(transmitted - received) * 100.0 / transmitted) : 0.0;
 
-    double rtt_min = 0, rtt_max = 0, rtt_avg = 0, jitter = 0;
-    if (ctx->sample_count) {
-        double sum = 0;
-        rtt_min = rtt_max = ctx->rtt_samples[0];
-        for (int i = 0; i < ctx->sample_count; i++) {
-            double v = ctx->rtt_samples[i];
-            sum += v;
-            if (v < rtt_min) rtt_min = v;
-            if (v > rtt_max) rtt_max = v;
-        }
-        rtt_avg = sum / ctx->sample_count;
-        double var_sum = 0;
-        for (int i = 0; i < ctx->sample_count; i++) {
-            double d = ctx->rtt_samples[i] - rtt_avg;
-            var_sum += d * d;
-        }
-        jitter = sqrt(var_sum / ctx->sample_count);
-    }
-
+    rtt_stats_t rtt = rtt_stats(ctx->rtt_samples, ctx->sample_count);
     ESP_LOGI(TAG, "Ping %s: sent=%" PRIu32 " received=%" PRIu32 " loss=%.2f%% time=%" PRIu32 "ms",
              ctx->label, transmitted, received, loss_pct, total_time_ms);
     if (ctx->sample_count) {
         ESP_LOGI(TAG, "Ping %s RTT: min=%.1fms avg=%.1fms max=%.1fms jitter(stddev)=%.1fms",
-                 ctx->label, rtt_min, rtt_avg, rtt_max, jitter);
+                 ctx->label, rtt.min, rtt.avg, rtt.max, rtt.jitter);
     } else {
         ESP_LOGW(TAG, "Ping %s: no replies received", ctx->label);
     }
 
     ctx->result = (netdiag_ping_result_t){
-        .ran = true,
         .sent = transmitted,
         .received = received,
         .loss_pct = (float)loss_pct,
-        .rtt_min_ms = (float)rtt_min,
-        .rtt_avg_ms = (float)rtt_avg,
-        .rtt_max_ms = (float)rtt_max,
-        .jitter_ms = (float)jitter,
+        .rtt_min_ms = (float)rtt.min,
+        .rtt_avg_ms = (float)rtt.avg,
+        .rtt_max_ms = (float)rtt.max,
+        .jitter_ms = (float)rtt.jitter,
     };
 
+    ctx->result.status = transmitted ? TEST_DONE : TEST_SETUP;
+    netdiag_ping_finished(ctx->key, &ctx->result);
     esp_ping_delete_session(hdl);
     xSemaphoreGive(ctx->done);
     release_session(ctx);
 }
 
-static ping_session_t *ping_target(const char *label, ip_addr_t target)
+static ping_session_t *ping_target(const char *label, ip_addr_t target, ping_key_t key)
 {
     ESP_LOGI(TAG, "Pinging %s...", label);
     esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
@@ -131,6 +115,7 @@ static ping_session_t *ping_target(const char *label, ip_addr_t target)
     }
     strlcpy(ctx->label, label, sizeof(ctx->label));
     atomic_init(&ctx->refs, 2);
+    ctx->key = key;
     ctx->started = xTaskGetTickCount();
     // Allow one receive timeout of scheduler slack beyond the worst-case pass.
     ctx->budget = pdMS_TO_TICKS(cfg.count * (cfg.timeout_ms + cfg.interval_ms) + cfg.timeout_ms);
@@ -154,11 +139,14 @@ static ping_session_t *ping_target(const char *label, ip_addr_t target)
     return ctx;
 }
 
-ping_session_t *ping_start(const char *host, bool ipv6, uint8_t scope_id)
+ping_session_t *ping_start(const char *host, ping_key_t key, uint8_t scope_id, netdiag_status_t *failure)
 {
+    bool ipv6 = key.ipv6;
+    *failure = TEST_SETUP;
     struct addrinfo hints = { .ai_family = ipv6 ? AF_INET6 : AF_INET, .ai_socktype = SOCK_RAW };
     struct addrinfo *res;
     if (getaddrinfo(host, NULL, &hints, &res) != 0) {
+        *failure = TEST_DNS;
         ESP_LOGE(TAG, "DNS resolve failed for %s", host);
         return NULL;
     }
@@ -174,5 +162,5 @@ ping_session_t *ping_start(const char *host, bool ipv6, uint8_t scope_id)
         target.type = IPADDR_TYPE_V4;
     }
     freeaddrinfo(res);
-    return ping_target(host, target);
+    return ping_target(host, target, key);
 }

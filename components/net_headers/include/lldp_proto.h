@@ -41,7 +41,7 @@ typedef struct {
     uint16_t ttl_seconds; // big-endian
 } __attribute__((packed)) lldp_ttl_t;
 
-/* Org-specific TLV value: net_tlv_t already strips the outer TLV
+/* Org-specific TLV value: lldp_tlv_t already strips the outer TLV
  * header, this is the OUI+subtype header of the *body* that follows. */
 typedef struct {
     uint8_t oui[3]; // 00:80:C2 for IEEE 802.1
