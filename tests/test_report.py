@@ -21,6 +21,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (path/'esp_eth.h').write_text('typedef void *esp_eth_handle_t;\n')
     (path/'sdkconfig.h').write_text('#define CONFIG_ETHERGALLOP_S3_BOARD_V067_YB 1\n')
     (path/'ethergallop_version.h').write_text('#define ETHERGALLOP_FIRMWARE_VERSION "v1.0.0"\n')
+    route = Path('components/netdiag/route_probe.c').read_text()
+    (path/'route_checks.h').write_text(
+        route[route.index('static uint32_t s_origin_last_link_id'):route.index('static void publish_report')] +
+        route[route.index('bool route_probe_copy_report'):route.index('esp_err_t route_probe_register_report_cb')])
     includes = ['-Icomponents/'+x+'/include' for x in
                 ('netdiag', 'connect', 'lldp', 'ptp_probe', 'board_profile')]
     cc = ['cc', '-std=c11', '-Wall', '-Werror', '-I'+tmp, '-I'+str(ble)]

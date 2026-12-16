@@ -33,8 +33,11 @@ connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_de
             strcpy(ipv6->global_addr, "2001:db8::1");
         }
     }
-    return (connect_context_t){
-        .enabled = true, .link_id = connected, .ipv4_id = connected ? 11 : 0, .ipv6_id = pass == 2 ? 12 : 0};
+    return (connect_context_t){.enabled = true,
+                               .link_id = connected,
+                               .last_link_id = 1,
+                               .ipv4_id = connected ? 11 : 0,
+                               .ipv6_id = pass == 2 ? 12 : 0};
 }
 
 void netdiag_copy_family(bool ipv6, netdiag_family_t *out)
@@ -95,18 +98,26 @@ esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
                                 .local_ptp_time_ns = 9007199254740993LL};
     return ESP_OK;
 }
-bool route_probe_copy_report(route_probe_report_t *out)
+// Use the production origin and cancellation checks with a simulated queue owner.
+static bool s_started = true, s_stop_requested;
+static route_probe_report_t s_report;
+#define xSemaphoreTake(m, t) ((void)0)
+#define xSemaphoreGive(m) ((void)0)
+#include "route_checks.h"
+
+static void prepare_route(void)
 {
-    *out = (route_probe_report_t){.link_id = 1,
-                                  .run_id = pass == 2 ? 4 : 3,
-                                  .hop_count = pass == 2 ? 64 : 1,
-                                  .target = "example.org",
-                                  .family = AF_INET,
-                                  .mode = ROUTE_PROBE_MODE_TRACEROUTE};
-    for (int i = 0; i < out->hop_count; i++) {
-        out->hops[i] = (route_probe_hop_t){.ttl = i + 1, .status = ROUTE_PROBE_TIMEOUT};
+    s_report = (route_probe_report_t){.link_id = 1,
+                                      .run_id = pass == 2 ? 4 : 3,
+                                      .hop_count = pass == 2 ? 64 : 1,
+                                      .target = "example.org",
+                                      .family = AF_INET,
+                                      .mode = ROUTE_PROBE_MODE_TRACEROUTE};
+    for (int i = 0; i < s_report.hop_count; i++) {
+        s_report.hops[i] = (route_probe_hop_t){.ttl = i + 1, .status = ROUTE_PROBE_TIMEOUT};
     }
-    return connected;
+    s_report.valid = true;
+    s_origin_last_link_id = 1;
 }
 
 int main(void)
@@ -114,7 +125,16 @@ int main(void)
     const uint8_t *bytes;
     assert(!report_encode(REPORT_ALL, "", &bytes));
     assert(!report_encode(REPORT_IDENTITY, "12345678901234567890123456789012", &bytes));
+    s_report = (route_probe_report_t){.valid = true, .run_id = 1, .error_code = -1};
+    s_origin_last_link_id = 1;
+    assert(!request_stop_requested());
+    size_t n = report_encode(REPORT_ROUTE, "", &bytes);
+    assert(n > 2 && bytes[0] == 0x3a);
+    s_origin_last_link_id = 0;
+    assert(request_stop_requested());
+    assert(report_encode(REPORT_ROUTE, "", &bytes) == 2 && bytes[0] == 0x48);
     for (pass = 0; pass <= 2; pass++) {
+        prepare_route();
         for (int section = REPORT_CONNECTION; section < REPORT_COUNT; section++) {
             size_t n = report_encode(section, "Lab 🔌", &bytes);
             assert(n);

@@ -354,7 +354,7 @@ static bool populate(eg_Section *msg, report_section_t id, const char *name)
                TEXT_BYTES(out->port_description, neighbor.port_description);
     }
     case REPORT_ROUTE:
-        if (!ctx.link_id || !route_probe_copy_report(&path) || path.link_id != ctx.link_id) break;
+        if (!route_probe_copy_report(&path) || path.link_id != ctx.link_id) break;
         return route(&msg->payload.route, &path);
     case REPORT_PTP: {
         ptp_probe_report_t clock;

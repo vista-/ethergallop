@@ -72,10 +72,19 @@ static void write_u16_be(uint8_t *bytes, uint16_t value)
     bytes[1] = (uint8_t)value;
 }
 
+// Only one job can own s_report. Keep its origin until a new enqueue succeeds.
+static uint32_t s_origin_last_link_id;
+
+static bool origin_current_locked(void)
+{
+    connect_context_t current = connect_snapshot(NULL, NULL);
+    return current.link_id == s_report.link_id && current.last_link_id == s_origin_last_link_id;
+}
+
 static bool request_stop_requested(void)
 {
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    bool stop = s_stop_requested;
+    bool stop = s_stop_requested || !origin_current_locked();
     xSemaphoreGive(s_state_mutex);
     return stop;
 }
@@ -519,12 +528,14 @@ static esp_err_t enqueue_request(route_probe_mode_t mode, const char *host, uint
         xSemaphoreGive(s_state_mutex);
         return ESP_ERR_INVALID_STATE;
     }
-    request.link_id = connect_snapshot(NULL, NULL).link_id;
+    connect_context_t origin = connect_snapshot(NULL, NULL);
+    request.link_id = origin.link_id;
     request.run_id = s_report.run_id == UINT32_MAX ? 1 : s_report.run_id + 1;
     if (xQueueSend(s_request_queue, &request, 0) != pdTRUE) {
         xSemaphoreGive(s_state_mutex);
         return ESP_ERR_NO_MEM;
     }
+    s_origin_last_link_id = origin.last_link_id;
     s_busy = true;
     s_stop_requested = false;
     memset(&s_report, 0, sizeof(s_report));
@@ -573,9 +584,10 @@ bool route_probe_copy_report(route_probe_report_t *report)
 {
     if (!report || !s_started) return false;
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
-    *report = s_report;
+    bool valid = s_report.valid && origin_current_locked();
+    if (valid) *report = s_report;
     xSemaphoreGive(s_state_mutex);
-    return report->valid;
+    return valid;
 }
 
 esp_err_t route_probe_register_report_cb(route_probe_report_cb_t cb, void *ctx)

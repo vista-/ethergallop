@@ -26,8 +26,8 @@ test = r"""
 #define ble_gap_terminate(x,y) abort()
 #define pdMS_TO_TICKS(x) (x)
 typedef unsigned TickType_t;
-typedef struct { bool enabled; unsigned link_id, ipv4_id, ipv6_id; } connect_context_t;
-static connect_context_t context = {true, 3, 5, 6};
+typedef struct { bool enabled; unsigned link_id, ipv4_id, ipv6_id, last_link_id; } connect_context_t;
+static connect_context_t context = {true, 3, 5, 6, 3};
 static unsigned s_conn_handle=1, s_connection_generation=1, s_reauth_generation;
 static unsigned s_subscription_conn_handle=1, s_authenticated_conn_handle=1;
 static bool s_subscribed=true, s_authenticated=true;
@@ -82,7 +82,7 @@ static bool xTaskNotifyWait(unsigned clear, unsigned after, uint32_t *out, unsig
             break;
         case 2:
             assert(lldp == 2 && last_section == REPORT_LLDP && last_revision == 1);
-            context.link_id = 4;
+            context.link_id = context.last_link_id = 4;
             *out = BIT_SECTION(REPORT_CONNECTION);
             break;
         case 3:

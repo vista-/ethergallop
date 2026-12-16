@@ -125,6 +125,7 @@ connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_de
     connect_context_t context = {
         .enabled = s_eth_enabled,
         .link_id = s_link_up ? s_link_id : 0,
+        .last_link_id = s_link_id,
         .ipv4_id = s_link_up && s_have_ip ? s_ipv4_id : 0,
         .ipv6_id = s_link_up && s_ipv6_detail.global_valid ? s_ipv6_id : 0,
     };

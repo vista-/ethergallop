@@ -75,6 +75,7 @@ typedef struct {
 typedef struct {
     bool enabled;
     uint32_t link_id, ipv4_id, ipv6_id;
+    uint32_t last_link_id; // Retained while down to distinguish successive offline periods.
 } connect_context_t;
 
 connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_detail_t *ipv6);

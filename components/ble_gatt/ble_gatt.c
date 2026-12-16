@@ -426,7 +426,8 @@ static void report_task(void *arg)
 
         connect_context_t context = connect_snapshot(NULL, NULL);
         uint32_t invalidate = 0;
-        if (context.link_id != previous.link_id) invalidate = ALL_SECTIONS & ~BIT_SECTION(REPORT_IDENTITY);
+        if (context.link_id != previous.link_id || context.last_link_id != previous.last_link_id)
+            invalidate = ALL_SECTIONS & ~BIT_SECTION(REPORT_IDENTITY);
         if (context.ipv4_id != previous.ipv4_id)
             invalidate |= BIT_SECTION(REPORT_IPV4) | BIT_SECTION(REPORT_OPTIONS) | BIT_SECTION(REPORT_PTP);
         if (context.ipv6_id != previous.ipv6_id) invalidate |= BIT_SECTION(REPORT_IPV6);
@@ -472,7 +473,8 @@ static void report_task(void *arg)
                                      cache->total, cache->offset);
         if (!length) continue;
         connect_context_t latest = connect_snapshot(NULL, NULL);
-        if (latest.link_id != context.link_id || latest.ipv4_id != context.ipv4_id ||
+        if (latest.link_id != context.link_id || latest.last_link_id != context.last_link_id ||
+            latest.ipv4_id != context.ipv4_id ||
             latest.ipv6_id != context.ipv6_id || latest.enabled != context.enabled) continue;
         uint16_t send_mtu;
         if (!connection_is_secure(conn, &send_mtu) || send_mtu != mtu ||
