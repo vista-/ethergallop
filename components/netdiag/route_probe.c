@@ -109,7 +109,14 @@ static void complete_report(route_probe_report_t *report)
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
     s_busy = false;
     s_stop_requested = false;
-    s_report = *report;
+    if (report->mode == ROUTE_PROBE_MODE_MTR) {
+        // Only published rounds are complete. The worker may have stopped mid-probe.
+        s_report.active = false;
+        s_report.family = report->family;
+        s_report.error_code = report->error_code;
+    } else {
+        s_report = *report;
+    }
     cb = s_report_cb;
     ctx = s_report_cb_ctx;
     xSemaphoreGive(s_state_mutex);

@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     route = Path('components/netdiag/route_probe.c').read_text()
     (path/'route_checks.h').write_text(
         route[route.index('static uint32_t s_origin_last_link_id'):route.index('static void publish_report')] +
+        route[route.index('static void complete_report'):route.index('static bool resolve_target')] +
         route[route.index('bool route_probe_copy_report'):route.index('esp_err_t route_probe_register_report_cb')])
     includes = ['-Icomponents/'+x+'/include' for x in
                 ('netdiag', 'connect', 'lldp', 'ptp_probe', 'board_profile')]

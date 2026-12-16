@@ -99,7 +99,9 @@ esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
     return ESP_OK;
 }
 // Use the production origin and cancellation checks with a simulated queue owner.
-static bool s_started = true, s_stop_requested;
+static bool s_started = true, s_stop_requested, s_busy;
+static route_probe_report_cb_t s_report_cb;
+static void *s_report_cb_ctx;
 static route_probe_report_t s_report;
 #define xSemaphoreTake(m, t) ((void)0)
 #define xSemaphoreGive(m) ((void)0)
@@ -122,6 +124,23 @@ static void prepare_route(void)
 
 int main(void)
 {
+    for (unsigned round = 0; round < 2; ++round) {
+        s_busy = s_stop_requested = true;
+        s_report = (route_probe_report_t){.mode = ROUTE_PROBE_MODE_MTR,
+                                          .active = true,
+                                          .round = round,
+                                          .hop_count = round,
+                                          .hops = {{.ttl = 1}}};
+        route_probe_report_t interrupted = {.mode = ROUTE_PROBE_MODE_MTR,
+                                            .family = AF_INET6,
+                                            .round = round + 1,
+                                            .hop_count = 30,
+                                            .error_code = -9};
+        complete_report(&interrupted);
+        assert(!s_busy && !s_stop_requested && !s_report.active);
+        assert(s_report.round == round && s_report.hop_count == round && s_report.hops[0].ttl == 1);
+        assert(s_report.family == AF_INET6 && s_report.error_code == -9);
+    }
     const uint8_t *bytes;
     assert(!report_encode(REPORT_ALL, "", &bytes));
     assert(!report_encode(REPORT_IDENTITY, "12345678901234567890123456789012", &bytes));

@@ -9,7 +9,7 @@ Use a 1–253 byte host of printable non-space ASCII (0x21–0x7e). Resolve once
 | `ping HOST TTL` | One probe, decimal TTL 1–255, one hop even on resolution failure. Cannot be stopped. |
 | `traceroute HOST` | One at each TTL 1–64 sequentially. Continue after timeout or TTL exceeded. End on echo, destination unreachable or local error. Publish each finalized hop as a growing prefix while active. Publish inactive on exit. |
 | `mtr HOST` | Repeat rounds starting at TTL 1 through 30. Space probes across one second, collecting replies while sending, then collect for up to another second. Replace hop samples each round. Trim to the first echo or unreachable TTL and use that bound next round. Without a terminal hop return to 30. Publish each completed round active. |
-| `stop` | Request asynchronous cancellation of active MTR only. Reject while idle, pinging or tracing. Disconnect requests the same cancellation for active MTR. |
+| `stop` | Request asynchronous cancellation of active MTR only. Reject while idle, pinging or tracing. Disconnect requests the same cancellation for active MTR. Retain the last completed round, or zero hops if none finished. A local error ending a round still carries its error code. |
 
 `routeProbe` in [report v2](report.md) has string `mode` (`ping`, `traceroute`, `mtr`), `target` and `family` (`ipv4` or `ipv6`, `unknown` before resolution), boolean `active`, numeric `round` (MTR starts at 1), `errorCode` and ordered `hops`. Each hop has numeric `ttl`, `rttMs`, `errorCode` and string `responder`, `status`. Status values are `echoReply`, `ttlExceeded`, `destinationUnreachable`, `icmpError`, `timeout`, `sendError` and `resolveError`. Resolution errors for trace/MTR can have no hops. Preserve numeric resolver and socket errors.
 
