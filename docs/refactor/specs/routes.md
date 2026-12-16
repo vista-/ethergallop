@@ -13,8 +13,10 @@ Use a 1–253 byte host of printable non-space ASCII (0x21–0x7e). Resolve once
 
 `routeProbe` in [report v2](report.md) has string `mode` (`ping`, `traceroute`, `mtr`), `target` and `family` (`ipv4` or `ipv6`, `unknown` before resolution), boolean `active`, numeric `round` (MTR starts at 1), `errorCode` and ordered `hops`. Each hop has numeric `ttl`, `rttMs`, `errorCode` and string `responder`, `status`. Status values are `echoReply`, `ttlExceeded`, `destinationUnreachable`, `icmpError`, `timeout`, `sendError` and `resolveError`. Resolution errors for trace/MTR can have no hops. Preserve numeric resolver and socket errors.
 
-The baseline publishes traceroute at dispatch and completion. The [companion requirement](companion.md) adds intermediate snapshots. In the [v3 proposal](../handover.md), associate each route with its originating link and job. Repeated jobs for the same target have distinct run IDs. Include a timeout only after its deadline. Never publish preallocated or in-flight hops as failures. Coalescing adjacent hops is fine. Preserve the final list and error code even if the terminal hop and completion share a revision.
+The baseline publishes traceroute at dispatch and completion. The [companion requirement](companion.md) adds intermediate snapshots. In the [v3 contract](../handover.md), associate each route with its originating link and job. Repeated jobs for the same target have distinct run IDs. Include a timeout only after its deadline. Never publish preallocated or in-flight hops as failures. Coalescing adjacent hops is fine. Preserve the final list and error code even if the terminal hop and completion share a revision.
 
 **Acceptance** — Test TTL 0, 1, 255, 256, overflow, whitespace, longest host, busy and idle stop. Replay dual-stack DNS, timeout then success, delayed previous-round replies and changing terminal TTL. Hold a later hop and verify the first completed hop renders while the trace is active. Check active and final reports on disconnect and immediate reuse after completion.
+
+The v3 route section uses ordered repeated hops and enums for mode, status and family. Preserve signed resolver and socket errors.
 
 Evidence — `components/netdiag/{route_probe.c,include/route_probe.h}` and `components/ble_gatt/ble_gatt.c`.

@@ -21,8 +21,10 @@ Read up to 512 bytes, skip the 14-byte Ethernet header. Walk bounded TLVs until 
 
 Store system name, system description and port description, truncated to 63, 127 and 63 bytes respectively. IEEE 802.1 OUI `00:80:c2` subtype 1 supplies the big-endian PVID. Subtype 3 VLAN names are log-only. Ignore unknown fields. Missing optional fields reset on replacement. Never read beyond supplied bytes. The current reader can retain complete mandatory fields before a truncated tail.
 
-Notify on publication and on clearing a valid neighbor. Replay an existing valid slot to a late observer. The S3 `lldp` object contains numeric `ttlS` (advertised value), `pvid`, boolean `pvidPresent` and strings `systemName`, `systemDescription`, `portDescription`. See [report](report.md) for absence.
+Notify on publication and on clearing a valid neighbor. Replay an existing valid slot to a late observer. The baseline S3 v2 `lldp` object contains numeric `ttlS` (advertised value), `pvid`, boolean `pvidPresent` and strings `systemName`, `systemDescription`, `portDescription`. See [report](report.md) for absence.
 
 **Acceptance** — Decode a sent frame before DHCP and after rename. Feed missing mandatory fields, truncated TLVs, PVID zero vs absent, oversized text and two senders. A refresh extends expiry. TTL zero, expiry and cable pull each remove a valid result. Reconnect restores both directions.
 
-Evidence — `components/lldp` and `components/net_headers/include/{lldp_proto,net_tlv}.h`.
+Report v3 carries retained neighbor text as bytes. Preserve the existing bounded observation and let the client replace invalid UTF-8 during display. Absent PVID differs from VLAN zero.
+
+Evidence — `components/lldp` and `components/net_headers/include/lldp_proto.h`. The TLV codec lives in `components/lldp/lldp_tlv.c`.

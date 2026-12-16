@@ -1,0 +1,264 @@
+syntax = "proto3";
+
+package eg;
+
+// Report v3. Field numbers 1 through 8 must match the BLE section ID.
+// A withdrawal uses clear=true and the ID of the withdrawn section.
+message Section {
+  oneof payload {
+    Connection connection = 1;
+    Identity identity = 2;
+    Family ipv4 = 3;
+    Family ipv6 = 4;
+    Options options = 5;
+    Neighbor lldp = 6;
+    Route route = 7;
+    Ptp ptp = 8;
+    bool clear = 9;
+  }
+}
+
+message Identity {
+  string device_name = 1;
+  string board_version = 2;
+  string firmware_version = 3;
+}
+
+message Connection {
+  bool enabled = 1;
+  bool link_up = 2;
+  uint32 link_id = 3;
+  Ipv4 ipv4 = 4;
+  Ipv6 ipv6 = 5;
+}
+
+message Ipv4 {
+  uint32 address_id = 1;
+  Lease dhcp = 2;
+}
+
+message Lease {
+  string ip = 1;
+  string gateway = 2;
+  string netmask = 3;
+  string dns_main = 4;
+  string dns_backup = 5;
+  uint32 lease_time_s = 6;
+  uint32 renew_time_s = 7;
+  uint32 rebind_time_s = 8;
+  bool capport_option_present = 9;
+  bool capport_option_captive = 10;
+}
+
+message Ipv6 {
+  uint32 address_id = 1;
+  string address = 2;
+  optional uint32 prefix_length = 3;
+  string link_local_address = 4;
+  optional uint32 link_local_prefix_length = 5;
+  bool ra_seen = 6;
+  string router = 7;
+  uint32 router_lifetime_s = 8;
+  bool ra_managed = 9;
+  bool ra_other = 10;
+  bool dhcp6_enabled = 11;
+  string dns_main = 12;
+  string dns_backup = 13;
+}
+
+message Options {
+  uint32 address_id = 1;
+  repeated DhcpOption raw_options = 2;
+}
+
+message DhcpOption {
+  uint32 code = 1;
+  uint32 original_length = 2;
+  bytes value = 3;
+}
+
+message Neighbor {
+  uint32 link_id = 1;
+  uint32 ttl_s = 2;
+  bytes system_name = 3;
+  bytes system_description = 4;
+  bytes port_description = 5;
+  optional uint32 pvid = 6;
+}
+
+enum TestState {
+  TEST_UNSPECIFIED = 0;
+  WAITING = 1;
+  RUNNING = 2;
+  DONE = 3;
+  FAILED = 4;
+  SKIPPED = 5;
+}
+
+enum Reason {
+  REASON_UNSPECIFIED = 0;
+  DNS = 1;
+  SETUP = 2;
+  TIMEOUT = 3;
+  IO = 4;
+  NO_GATEWAY = 5;
+  CAPTIVE_PORTAL = 6;
+}
+
+message Family {
+  enum State {
+    UNSPECIFIED = 0;
+    PENDING = 1;
+    COMPLETE = 2;
+    NOT_APPLICABLE = 3;
+  }
+  State state = 1;
+  uint32 address_id = 2;
+  uint32 run_id = 3;
+  optional uint64 started_ms = 4;
+  Probes ping_gateway = 5;
+  Probes ping1111 = 6;
+  Probes ping_google = 7;
+  Tcp tcp_google80 = 8;
+  ExternalIp external_ip = 9;
+  PathMtu pmtud = 10;
+  Portal captive_portal = 11; // IPv4 only
+  Probes stun = 12; // IPv4 only
+}
+
+// Measurements apply only when DONE. STUN also reports reordering.
+message Probes {
+  TestState state = 1;
+  Reason reason = 2;
+  uint32 sent = 3;
+  uint32 received = 4;
+  float loss_pct = 5;
+  float rtt_min_ms = 6;
+  float rtt_avg_ms = 7;
+  float rtt_max_ms = 8;
+  float jitter_ms = 9;
+  uint32 out_of_order = 10;
+  float out_of_order_pct = 11;
+}
+
+message Tcp {
+  TestState state = 1;
+  Reason reason = 2;
+  bool ok = 3;
+  uint32 port = 4;
+  float connect_ms = 5;
+}
+
+message ExternalIp {
+  TestState state = 1;
+  Reason reason = 2;
+  bytes address = 3; // IPv4 HTTP response can contain non-UTF-8 data.
+}
+
+message PathMtu {
+  TestState state = 1;
+  Reason reason = 2;
+  uint32 pmtu = 3;
+  sint32 error = 4;
+}
+
+message Portal {
+  enum Verdict {
+    UNKNOWN = 0;
+    DETECTED = 1;
+    NOT_DETECTED = 2;
+  }
+  TestState state = 1;
+  Reason reason = 2;
+  optional Verdict verdict = 3;
+}
+
+message Route {
+  enum Mode {
+    UNSPECIFIED = 0;
+    PING = 1;
+    TRACEROUTE = 2;
+    MTR = 3;
+  }
+  enum AddressFamily {
+    UNKNOWN = 0;
+    IPV4 = 1;
+    IPV6 = 2;
+  }
+  uint32 link_id = 1;
+  uint32 run_id = 2;
+  Mode mode = 3;
+  bytes target = 4;
+  AddressFamily family = 5;
+  bool active = 6;
+  uint32 round = 7;
+  sint32 error_code = 8;
+  repeated Hop hops = 9;
+}
+
+message Hop {
+  enum Status {
+    UNSPECIFIED = 0;
+    ECHO_REPLY = 1;
+    TTL_EXCEEDED = 2;
+    DESTINATION_UNREACHABLE = 3;
+    ICMP_ERROR = 4;
+    TIMEOUT = 5;
+    SEND_ERROR = 6;
+    RESOLVE_ERROR = 7;
+  }
+  uint32 ttl = 1;
+  Status status = 2;
+  string responder = 3;
+  float rtt_ms = 4;
+  sint32 error_code = 5;
+}
+
+message Ptp {
+  enum State {
+    UNSPECIFIED = 0;
+    LISTENING = 1;
+    MASTER_OBSERVED = 2;
+    SYNC_SEEN = 3;
+    ESTIMATING = 4;
+    STALE = 5;
+    ERROR = 6;
+  }
+  uint32 address_id = 1;
+  State state = 2;
+  sint32 status_code = 3;
+  bool detected = 4;
+  bool sample_valid = 5;
+  bytes local_id = 6;
+  optional bytes master_id = 7;
+  optional bytes gm_id = 8;
+  bool observed_best = 9;
+  uint32 master_port_number = 10;
+  uint32 domain = 11;
+  uint32 transport_specific = 12;
+  uint32 last_rx_age_ms = 13;
+  optional sint64 offset_ns = 14;
+  optional sint64 path_delay_ns = 15;
+  optional sint32 rate_ppb = 16;
+  optional int64 local_ptp_time_ns = 17;
+  uint32 sync_count = 18;
+  uint32 follow_up_count = 19;
+  uint32 delay_req_count = 20;
+  uint32 delay_resp_count = 21;
+  uint32 announce_count = 22;
+  string timestamp_mode = 23;
+  Announce announce = 24;
+}
+
+message Announce {
+  uint32 priority1 = 1;
+  uint32 priority2 = 2;
+  uint32 clock_class = 3;
+  uint32 clock_accuracy = 4;
+  uint32 offset_scaled_log_variance = 5;
+  uint32 steps_removed = 6;
+  sint32 utc_offset = 7;
+  bool time_traceable = 8;
+  bool frequency_traceable = 9;
+  bool ptp_timescale = 10;
+}

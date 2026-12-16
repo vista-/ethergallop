@@ -10,4 +10,4 @@ Use [OTA](ota.md) opcode 5 and characteristic 0B. Board, digest, raw size, statu
 
 **Acceptance** — Use known images of 1, 16384 and 16385 bytes in decoder tests. Split a length prefix between packets, combine the end and start of adjacent blocks, corrupt checksum and append trailing bytes. Disconnect inside block two. The checkpoint must still point to its length prefix with raw committed at 16384. Replay and compare final flash digest with raw transfer. Test saturation, reconnect metadata mismatch, allocation failure and repeated abort.
 
-Evidence — `components/ble_ota/ble_ota.c`, especially `compressed_data_access`, `consume_compressed` and `worker_task`.
+Evidence — `components/ble_ota/{ble_ota,ota_block}.c`, especially `compressed_data_access`, `consume_compressed` and `worker_task`.

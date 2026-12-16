@@ -1,6 +1,6 @@
 # Path MTU discovery
 
-Measure the largest confirmed complete IP packet in bytes within the tested range. A missing reply never establishes a smaller MTU. Report v2 exposes `ran`, `ok`, `pmtu` and numeric `error`. The [v3 proposal](../handover.md) replaces `ran` with explicit test status. Use the MTU only on success. Never consume traffic owned by another diagnostic.
+Measure the largest confirmed complete IP packet in bytes within the tested range. A missing reply never establishes a smaller MTU. Report v2 exposes `ran`, `ok`, `pmtu` and numeric `error`. The [v3 contract](../handover.md) replaces `ran` with explicit test status. Use the MTU only on success. Never consume traffic owned by another diagnostic.
 
 ## IPv4
 

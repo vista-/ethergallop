@@ -1,15 +1,15 @@
 # BLE discovery, pairing, identity and commands
 
-The table lists the current GATT database. Task 2A coordinates the [proposed replacement of 02 and 04](../handover.md) with the app. No cross-version support is required. Preserve the remaining services and security rules.
+The table lists the v3 GATT database. Suffixes 02 and 04 are retired in the [coordinated cutover](../handover.md). No cross-version support is required. Preserve the remaining services and security rules.
 
-S3 only. One NimBLE peripheral connection, preferred ATT MTU 517, persistent bonds. UUIDs below use the prefix `7B9E4D4E-1A6B-4E81-9A6D-4547480000` followed by the two hexadecimal digits shown. All multibyte BLE binary fields in this specification set are little-endian.
+S3 only. One NimBLE peripheral connection, preferred ATT MTU 517, persistent bonds. UUIDs below use the prefix `7B9E4D4E-1A6B-4E81-9A6D-4547480000` followed by the two hexadecimal digits shown. Multibyte header fields are little-endian. Section contents use proto3 wire encoding.
 
 | Suffix | Function | Operations |
 | --- | --- | --- |
 | 01 | Diagnostics primary service | Advertised |
-| 02 | [Report](report.md) | Read, notify |
+| 0C | [Report v3](report.md) | Notify only |
 | 03 | Command | Write with response |
-| 04 | Report chunk control | Write with response |
+| 0D | Refresh v3 | Write with response |
 | 05 | [Capture status](capture.md) | Read |
 | 06 | Capture stream | Notify |
 | 07 | [OTA primary service](ota.md) | Discover after connection |
@@ -20,7 +20,7 @@ S3 only. One NimBLE peripheral connection, preferred ATT MTU 517, persistent bon
 
 ## Session
 
-Initialize NVS without erasing it on error. Register GAP, GATT and both custom services. At host sync verify both capture handles against registration. If missing or mismatched, do not advertise. Send Service Changed over the full handle range for subscribed bonded clients. Advertise general discoverability, BLE only, GAP appearance 0x0500 and complete service 01 UUID. Put name in scan response, shortened to at most 29 bytes on UTF-8 boundaries and marked shortened if needed. Successful advertising start signals [OTA readiness](ota.md).
+Initialize NVS without erasing it on error. Register GAP, GATT and both custom services. At host sync verify Report v3, Refresh and both capture handles against registration. If missing or mismatched, do not advertise. Send Service Changed over the full handle range for subscribed bonded clients. Advertise general discoverability, BLE only, GAP appearance 0x0500 and complete service 01 UUID. Put name in scan response, shortened to at most 29 bytes on UTF-8 boundaries and marked shortened if needed. Successful advertising start signals [OTA readiness](ota.md).
 
 Configure display-only passkey, bonding, MITM, Secure Connections and encryption and identity key distribution. Initiate security on connect and use the stored passkey for display requests. Delete the peer record and retry on repeat pairing. Permit protected values and outgoing data only with a live encrypted, authenticated, bonded connection. Recheck at send time. Subscription alone grants no access. Preserve early encryption or subscription events around connect and ignore stale handles. Reauthenticate on reconnection. Missing peer key on the current connection deletes the peer bond and terminates the connection. Failed security must never expose reports, frames or firmware state.
 
@@ -28,7 +28,7 @@ Track report, capture and OTA subscriptions separately. Refresh after security, 
 
 ## First usable report
 
-After security and subscription, support immediate synchronization of [current results](report.md) including in-progress measurements. In v2 the client can read the snapshot. In the proposed v3 client flow, subscribe and request all sections on each reconnect. Handle either ordering of security and subscription. Keep command handling and report refresh responsive while diagnostics, PTP, routes or capture are busy. Protect OTA and capture session boundaries. No settings, subscription or security relaxation is needed for faster feedback.
+After security and subscription, support immediate synchronization of [current results](report.md) including in-progress measurements. In v2 the client can read the snapshot. In the v3 client flow, subscribe and request all sections on each reconnect. Handle either ordering of security and subscription. Keep command handling and report refresh responsive while diagnostics, PTP, routes or capture are busy. Protect OTA and capture session boundaries. No settings, subscription or security relaxation is needed for faster feedback.
 
 ## Identity
 

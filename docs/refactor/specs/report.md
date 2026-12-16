@@ -1,10 +1,13 @@
-# Report v2 and chunk transfer
+# Report v3 over BLE
 
-This document records the v2 wire baseline and the delivery requirements below. The owner chose a coordinated cutover. Review the [Report v3 proposal](../handover.md) in task 2A and freeze the replacement here before coding. Retain v2 fixtures for comparison only.
+The [proto3 schema](../../../protocol/report.proto) defines field numbers and types. The [handover](../handover.md) defines GATT discovery, framing, mapping, refresh, reassembly and recovery. The [shared fixtures](../fixtures/report-v3.json) cover interoperability. Only the historical sections below describe v2.
 
-S3 [BLE](ble.md) Report carries a compact UTF-8 JSON snapshot. No trailing NUL on the wire. Root keys are numeric `version` (2), numeric `revision` and object `data`. Start revision at 1. Compare serialized data bytes, increment on change and skip zero on unsigned 32-bit wrap. A repeated notification can carry the same revision. Each serialized data and envelope buffer is currently 24576 bytes including space for termination. Encoding or allocation failure is an error. Never present a partial JSON document as a successful revision.
+## Encoding and evolution
 
-The baseline serializes snapshots on connectivity, diagnostic, LLDP, route and PTP updates. PTP state changes bypass its one-second coalescing interval. A three-second idle queue timeout forces refresh. Notify subscribers on change and on explicit refresh, diagnostic or route events even if unchanged. Events can coalesce. A read returns the current cache. The event queue holds 16 items and producers do not block on a full queue. Treat individual sources as independently updated.
+- Encode one `eg.Section` per revision with nanopb. Use one payload choice matching the header ID or an explicit clear for withdrawn data. Empty and invalid messages never represent a successful measurement. The test state determines whether scalar measurements apply. A completed zero is meaningful even when proto3 omits its default wire value.
+- Use the bounds in [report.options](../../../protocol/report.options) for firmware storage. Enforce at most 64 hops, 16 options and 32 stored bytes per option. Use bytes for raw observations that can contain NULs or malformed text. Textual IP addresses and the validated device name remain strings. Keep local clock values as integers and preserve presence for measurements where zero is valid.
+- Use length-aware buffers. Compare the full encoded bytes only within the same firmware version. Reject oversized or failed encoding without replacing the cache or advancing its revision. Never allocate one maximum report per section. Network callbacks only publish state.
+- Reserve retired tags and enum numbers. Additive fields must be safe to ignore. Coordinate incompatible semantic or framing changes with a new version and matching client. Preserve the existing command, capture and OTA contracts.
 
 ## Required progressive delivery
 
@@ -15,6 +18,12 @@ Follow the [companion acceptance criteria](companion.md). Each published section
 3. Allow the client to finish a coherent revision of each section under sustained ordinary updates. Coalesce newer observations during transfer and make the latest snapshot available promptly afterward. Bound the wait for an abandoned transfer. The current published revision remains authoritative until replaced. Reject stale data and invalid requests. No mixing bytes, extending a download indefinitely or retaining an unbounded history.
 4. Supersede obsolete network state on address or link loss even mid-transfer. Discard displaced data and refresh from current state. Clear transfer state on disconnect, loss of authorization or relevant MTU change. Never deliver queued frames to a replacement connection.
 5. Under PTP, MTR or capture load, ensure both request responses and fresh results make progress. Check completion on the phone, including reassembly and rendering. Log missed updates and distinguish transport delay from test duration.
+
+## Historical v2 transport at b1d6014
+
+S3 [BLE](ble.md) Report carries a compact UTF-8 JSON snapshot. No trailing NUL on the wire. Root keys are numeric `version` (2), numeric `revision` and object `data`. Start revision at 1. Compare serialized data bytes, increment on change and skip zero on unsigned 32-bit wrap. A repeated notification can carry the same revision. Each serialized data and envelope buffer is currently 24576 bytes including space for termination. Encoding or allocation failure is an error. Never present a partial JSON document as a successful revision.
+
+The baseline serializes snapshots on connectivity, diagnostic, LLDP, route and PTP updates. PTP state changes bypass its one-second coalescing interval. A three-second idle queue timeout forces refresh. Notify subscribers on change and on explicit refresh, diagnostic or route events even if unchanged. Events can coalesce. A read returns the current cache. The event queue holds 16 items and producers do not block on a full queue. Treat individual sources as independently updated.
 
 ## Baseline v2 data schema
 
@@ -64,4 +73,4 @@ IPv4 also has string `captivePortal` (`unknown`, `detected` or `notDetected`) an
 
 **Baseline v2 checks** — With MTU 23 and 25 bytes of test input, expect lengths 8, 8, 8, 1. Test direct-read boundary separately. Check MTU 517, duplicate requests, stale rejection, rapid PTP updates, maximum DHCP, 64 hops, LLDP expiry, null transitions, wrap, malformed writes and disconnect between request and notification. Run the [phone timing and starvation tests](companion.md) with a deliberately stalled measurement and a busy report source.
 
-Evidence — `components/ble_gatt/ble_gatt.c` functions `serialize_report`, `report_access`, `control_access`, `send_report_chunk` and `report_task`.
+The live v3 encoder and transport are in `components/ble_gatt/{report_encode,report_frame,ble_gatt}.c`. Baseline evidence at `b1d6014` — `components/ble_gatt/ble_gatt.c` functions `serialize_report`, `report_access`, `control_access`, `send_report_chunk` and `report_task`.

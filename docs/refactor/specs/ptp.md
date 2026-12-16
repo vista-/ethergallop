@@ -19,4 +19,6 @@ Use software timestamps in the receiving task (`software/receive-task`). Derive 
 
 **Acceptance** — P4 with and without a valid clock, repeat manually after the window. S3 replay one-step and two-step exchanges, unrelated response, domain change, candidate tie, source change, missing Announce, socket failure and replug. With T1=1000, T2=5000, T3=7000 and T4=3400 ns expect 200 ns delay, anchor 1200 ns and no first-sample rate.
 
+Use signed 64-bit nanoseconds in [Report v3](report.md). Presence distinguishes a valid zero estimate from an absent one. Clock IDs are eight bytes in observed order.
+
 Evidence — `components/ptp_probe/{CMakeLists.txt,ptp_probe.c,ptp_probe_s3.c}` and `main/app_main.c`.

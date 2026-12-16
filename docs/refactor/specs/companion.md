@@ -16,12 +16,12 @@ On both S3 boards, users must see useful results while the tester is still worki
 
 ## How to interpret a partial result
 
-Use [Report v2](report.md) for the baseline. The [proposed v3 cutover](../handover.md) replaces each section independently. Match results to the current link, address and run. Clear affected rows on invalidation or a new run. A partial result means a measurement is ready while other work continues. Never render a fragment of JSON or require a previous revision to interpret the next one.
+Use [Report v2](report.md) for the baseline. The [v3 cutover](../handover.md) replaces each section independently. Match results to the current link, address and run. Clear affected rows on invalidation or a new run. A partial result means a measurement is ready while other work continues. Decode the complete [protobuf Section](../../../protocol/report.proto) before rendering. Do not require a previous revision. Respect optional presence, validate the payload choice and clear only the withdrawn section.
 
 - Render [connection](connectivity.md), [LLDP](lldp.md), [PTP](ptp.md), [diagnostics](diagnostics.md) and [routes](routes.md) independently. Update changed values in place. Do not clear the whole view on a new revision.
 - In v2, within a `pending` family, show finalized tests with `ran=true`. Treat `ran=false` as unavailable so far. When the family becomes `complete`, a false flag means no result was produced. A `notApplicable` family has no current usable address. Never present default zeros as measurements.
-- `ran` does not imply success. Use `ok` where present and actual sent/received counts for loss. With zero replies, do not show zero millisecond latency as a successful response. Portal `unknown` is inconclusive and cannot distinguish an unfinished check from an inconclusive one.
-- In the v3 proposal, show `waiting` and `running` as progress, `done` as an observation and `failed` or `skipped` with its reason. A completed loss measurement remains useful. Only show a portal verdict once classified. A new family run leaves the other family's results intact.
+- In v2, `ran` does not imply success. Use `ok` where present and actual sent/received counts for loss. With zero replies, do not show zero millisecond latency as a successful response. Portal `unknown` is inconclusive and cannot distinguish an unfinished check from an inconclusive one.
+- In the v3 contract, show `waiting` and `running` as progress, `done` as an observation and `failed` or `skipped` with its reason. A completed loss measurement remains useful. Only show a portal verdict once classified. A new family run leaves the other family's results intact.
 - Expect skipped, duplicate and coalesced revisions. A command acknowledgement or descriptor alone is insufficient to show a measurement. A client joining halfway through must be able to render the next valid snapshot without seeing the pending transition.
 
 ## Timing baseline and release criteria

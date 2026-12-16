@@ -31,4 +31,4 @@ Collect for up to 20 ms, targeting MTU minus 19 bytes capped at 1024 bytes. Alwa
 
 **Acceptance** — Test absent subscriber, repeated start, MTU 23 and 517, RX and TX ordering, failed TX, LLDP consumption, 384/385-byte frames, saturated queue, mid-batch stop, temporary pressure, handle reuse and immediate restart. Check status and decoded bytes. Confirm normal DHCP, LLDP and diagnostics still work under capture load. Use synthetic traffic for retained fixtures.
 
-Evidence — `components/capture`, `main/board_eth_init_esp32s3_w5500.c` and the capture callbacks and stream task in `components/ble_gatt/ble_gatt.c`.
+Evidence — `components/capture`, `main/board_eth_init_esp32s3_w5500.c` and the capture callbacks and stream task in `components/ble_gatt/{ble_gatt,capture_stream}.c`.

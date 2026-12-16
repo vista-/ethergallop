@@ -24,3 +24,9 @@ The S3 flash layout has two 2 MiB OTA slots. See the [partition migration guide]
 ## W5500 SPI clock
 
 Each S3 board preset has its own W5500 SPI clock setting under **EtherGallop board** in menuconfig. Both v0.67-YB and dev-WS-S3-ETH default to 33 MHz.
+
+## Companion protocol and firmware tests
+
+S3 firmware on this branch requires a matching Report v3 app. Generate the app's protobuf bindings from [report.proto](protocol/report.proto) and test them against the [shared frames](docs/refactor/fixtures/report-v3.json). The [BLE handover](docs/refactor/handover.md) covers discovery, partial results and recovery. Command, capture and OTA formats stay unchanged.
+
+The [refactor plan and specifications](docs/refactor/plan.md) describe ownership and behavior. See [verification](docs/refactor/verification.md) for host tests, binding regeneration and release checks. The firmware build includes the nanopb encoder and generated C bindings. It needs no separate protobuf installation.

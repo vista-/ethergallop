@@ -1,0 +1,784 @@
+{
+  "service": "01",
+  "notify": "0C",
+  "write": "0D",
+  "refreshAll": "0300",
+  "refreshLldp": "0306",
+  "invalidWrites": [
+    "",
+    "03",
+    "0309",
+    "0201",
+    "030000"
+  ],
+  "initial": [
+    {
+      "section": 1,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "03010600000000001b000a19080110011801220f",
+        "0301060000000a001b00080b120b0a093139322e",
+        "03010600000014001b00302e322e322a00"
+      ],
+      "expected": {
+        "connection": {
+          "enabled": true,
+          "linkUp": true,
+          "linkId": 1,
+          "ipv4": {
+            "addressId": 11,
+            "dhcp": {
+              "ip": "192.0.2.2"
+            }
+          },
+          "ipv6": {}
+        }
+      }
+    },
+    {
+      "section": 2,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "03020600000000001e00121c0a084c616220f09f",
+        "0302060000000a001e00948c120876302e36372d",
+        "03020600000014001e0059421a0676312e302e30"
+      ],
+      "expected": {
+        "identity": {
+          "deviceName": "Lab 🔌",
+          "boardVersion": "v0.67-YB",
+          "firmwareVersion": "v1.0.0"
+        }
+      }
+    },
+    {
+      "section": 3,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "030306000000000036001a340801100b180220ca",
+        "0303060000000a003600072a09080318032d0000",
+        "03030600000014003600c842320208023a040804",
+        "0303060000001e0036001001420208014a020801",
+        "03030600000028003600520208015a0408031802",
+        "0303060000003200360062020801"
+      ],
+      "expected": {
+        "ipv4": {
+          "state": "PENDING",
+          "addressId": 11,
+          "runId": 2,
+          "startedMs": "970",
+          "pingGateway": {
+            "state": "DONE",
+            "sent": 3,
+            "lossPct": 100.0
+          },
+          "ping1111": {
+            "state": "RUNNING"
+          },
+          "pingGoogle": {
+            "state": "FAILED",
+            "reason": "DNS"
+          },
+          "tcpGoogle80": {
+            "state": "WAITING"
+          },
+          "externalIp": {
+            "state": "WAITING"
+          },
+          "pmtud": {
+            "state": "WAITING"
+          },
+          "captivePortal": {
+            "state": "DONE",
+            "verdict": "NOT_DETECTED"
+          },
+          "stun": {
+            "state": "WAITING"
+          }
+        }
+      }
+    },
+    {
+      "section": 4,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "0304060000000000040022020803"
+      ],
+      "expected": {
+        "ipv6": {
+          "state": "NOT_APPLICABLE"
+        }
+      }
+    },
+    {
+      "section": 5,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "030506000000000004002a02080b"
+      ],
+      "expected": {
+        "options": {
+          "addressId": 11
+        }
+      }
+    },
+    {
+      "section": 6,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "03060600000000000e00320c080110781a046c61",
+        "0306060000000a000e0062ff3002"
+      ],
+      "expected": {
+        "lldp": {
+          "linkId": 1,
+          "ttlS": 120,
+          "systemName": "bGFi/w==",
+          "pvid": 2
+        }
+      }
+    },
+    {
+      "section": 7,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "03070600000000001d003a1b080110031802220b",
+        "0307060000000a001d006578616d706c652e6f72",
+        "03070600000014001d006728014a0408011005"
+      ],
+      "expected": {
+        "route": {
+          "linkId": 1,
+          "runId": 3,
+          "mode": "TRACEROUTE",
+          "target": "ZXhhbXBsZS5vcmc=",
+          "family": "IPV4",
+          "hops": [
+            {
+              "ttl": 1,
+              "status": "TIMEOUT"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "section": 8,
+      "revision": 6,
+      "mtu": 23,
+      "frames": [
+        "030806000000000036004234080b100420013208",
+        "0308060000000a00360000000000000000007000",
+        "0308060000001400360088018180808080808010",
+        "0308060000001e003600ba0115736f6674776172",
+        "03080600000028003600652f726563656976652d",
+        "030806000000320036007461736b"
+      ],
+      "expected": {
+        "ptp": {
+          "addressId": 11,
+          "state": "ESTIMATING",
+          "detected": true,
+          "localId": "AAAAAAAAAAA=",
+          "offsetNs": "0",
+          "localPtpTimeNs": "9007199254740993",
+          "timestampMode": "software/receive-task"
+        }
+      }
+    }
+  ],
+  "dualStack": [
+    {
+      "section": 1,
+      "revision": 7,
+      "mtu": 517,
+      "frames": [
+        "03010700000000002c000a2a080110011801220f080b120b0a093139322e302e322e322a11080c120b323030313a6462383a3a311840"
+      ],
+      "expected": {
+        "connection": {
+          "enabled": true,
+          "linkUp": true,
+          "linkId": 1,
+          "ipv4": {
+            "addressId": 11,
+            "dhcp": {
+              "ip": "192.0.2.2"
+            }
+          },
+          "ipv6": {
+            "addressId": 12,
+            "address": "2001:db8::1",
+            "prefixLength": 64
+          }
+        }
+      }
+    },
+    {
+      "section": 3,
+      "revision": 7,
+      "mtu": 517,
+      "frames": [
+        "03030700000000003b001a390802100b180320a8142a04080510053204080510063a04080510064204080510064a04080510065204080510065a0408031801620408051006"
+      ],
+      "expected": {
+        "ipv4": {
+          "state": "COMPLETE",
+          "addressId": 11,
+          "runId": 3,
+          "startedMs": "2600",
+          "pingGateway": {
+            "state": "SKIPPED",
+            "reason": "NO_GATEWAY"
+          },
+          "ping1111": {
+            "state": "SKIPPED",
+            "reason": "CAPTIVE_PORTAL"
+          },
+          "pingGoogle": {
+            "state": "SKIPPED",
+            "reason": "CAPTIVE_PORTAL"
+          },
+          "tcpGoogle80": {
+            "state": "SKIPPED",
+            "reason": "CAPTIVE_PORTAL"
+          },
+          "externalIp": {
+            "state": "SKIPPED",
+            "reason": "CAPTIVE_PORTAL"
+          },
+          "pmtud": {
+            "state": "SKIPPED",
+            "reason": "CAPTIVE_PORTAL"
+          },
+          "captivePortal": {
+            "state": "DONE",
+            "verdict": "DETECTED"
+          },
+          "stun": {
+            "state": "SKIPPED",
+            "reason": "CAPTIVE_PORTAL"
+          }
+        }
+      }
+    },
+    {
+      "section": 4,
+      "revision": 7,
+      "mtu": 517,
+      "frames": [
+        "03040700000000003b0022390802100c180320002a04080510053204080410023a04080410034204080320504a0f08031a0b323030313a6462383a3a325206080410042011"
+      ],
+      "expected": {
+        "ipv6": {
+          "state": "COMPLETE",
+          "addressId": 12,
+          "runId": 3,
+          "startedMs": "0",
+          "pingGateway": {
+            "state": "SKIPPED",
+            "reason": "NO_GATEWAY"
+          },
+          "ping1111": {
+            "state": "FAILED",
+            "reason": "SETUP"
+          },
+          "pingGoogle": {
+            "state": "FAILED",
+            "reason": "TIMEOUT"
+          },
+          "tcpGoogle80": {
+            "state": "DONE",
+            "port": 80
+          },
+          "externalIp": {
+            "state": "DONE",
+            "address": "MjAwMTpkYjg6OjI="
+          },
+          "pmtud": {
+            "state": "FAILED",
+            "reason": "IO",
+            "error": -9
+          }
+        }
+      }
+    },
+    {
+      "section": 5,
+      "revision": 7,
+      "mtu": 517,
+      "frames": [
+        "030507000000000095022a9205080b122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e001",
+        "030507000000f601950210241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000122708e00110241a200100ff0000000000000000000000000000000000000000000000000000000000"
+      ],
+      "expected": {
+        "options": {
+          "addressId": 11,
+          "rawOptions": [
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            },
+            {
+              "code": 224,
+              "originalLength": 36,
+              "value": "AQD/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            }
+          ]
+        }
+      }
+    },
+    {
+      "section": 7,
+      "revision": 7,
+      "mtu": 517,
+      "frames": [
+        "030707000000000098013a9503080110041802220b6578616d706c652e6f726728014a04080110054a04080210054a04080310054a04080410054a04080510054a04080610054a04080710054a04080810054a04080910054a04080a10054a04080b10054a04080c10054a04080d10054a04080e10054a04080f10054a04081010054a04081110054a04081210054a04081310054a04081410054a04081510054a04081610054a04081710054a04081810054a04081910054a04081a10054a04081b10054a04081c10054a04081d10054a04081e10054a04081f10054a04082010054a04082110054a04082210054a04082310054a04082410054a04082510054a04082610054a04082710054a04082810054a04082910054a04082a10054a04082b10054a04082c10054a04082d10054a04082e10054a04082f10054a04083010054a04083110054a04083210054a04083310054a04083410054a04083510054a04083610054a04083710054a04083810054a04083910054a04083a10054a04083b10054a04083c10054a04083d10054a04083e10054a04083f10054a0408401005"
+      ],
+      "expected": {
+        "route": {
+          "linkId": 1,
+          "runId": 4,
+          "mode": "TRACEROUTE",
+          "target": "ZXhhbXBsZS5vcmc=",
+          "family": "IPV4",
+          "hops": [
+            {
+              "ttl": 1,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 2,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 3,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 4,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 5,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 6,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 7,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 8,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 9,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 10,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 11,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 12,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 13,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 14,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 15,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 16,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 17,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 18,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 19,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 20,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 21,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 22,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 23,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 24,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 25,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 26,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 27,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 28,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 29,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 30,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 31,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 32,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 33,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 34,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 35,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 36,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 37,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 38,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 39,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 40,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 41,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 42,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 43,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 44,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 45,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 46,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 47,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 48,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 49,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 50,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 51,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 52,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 53,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 54,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 55,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 56,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 57,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 58,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 59,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 60,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 61,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 62,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 63,
+              "status": "TIMEOUT"
+            },
+            {
+              "ttl": 64,
+              "status": "TIMEOUT"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "linkLoss": [
+    {
+      "section": 1,
+      "revision": 8,
+      "mtu": 23,
+      "frames": [
+        "030108000000000008000a06080122002a00"
+      ],
+      "expected": {
+        "connection": {
+          "enabled": true,
+          "ipv4": {},
+          "ipv6": {}
+        }
+      }
+    },
+    {
+      "section": 3,
+      "revision": 8,
+      "mtu": 23,
+      "frames": [
+        "030308000000000004001a020803"
+      ],
+      "expected": {
+        "ipv4": {
+          "state": "NOT_APPLICABLE"
+        }
+      }
+    },
+    {
+      "section": 4,
+      "revision": 8,
+      "mtu": 23,
+      "frames": [
+        "0304080000000000040022020803"
+      ],
+      "expected": {
+        "ipv6": {
+          "state": "NOT_APPLICABLE"
+        }
+      }
+    },
+    {
+      "section": 5,
+      "revision": 8,
+      "mtu": 23,
+      "frames": [
+        "030508000000000002004801"
+      ],
+      "expected": {
+        "clear": true
+      }
+    },
+    {
+      "section": 6,
+      "revision": 7,
+      "mtu": 23,
+      "frames": [
+        "030607000000000002004801"
+      ],
+      "expected": {
+        "clear": true
+      }
+    },
+    {
+      "section": 7,
+      "revision": 8,
+      "mtu": 23,
+      "frames": [
+        "030708000000000002004801"
+      ],
+      "expected": {
+        "clear": true
+      }
+    },
+    {
+      "section": 8,
+      "revision": 7,
+      "mtu": 23,
+      "frames": [
+        "030807000000000002004801"
+      ],
+      "expected": {
+        "clear": true
+      }
+    }
+  ],
+  "lldpWithdrawal": {
+    "section": 6,
+    "revision": 7,
+    "mtu": 23,
+    "frames": [
+      "030607000000000002004801"
+    ],
+    "expected": {
+      "clear": true
+    }
+  }
+}
