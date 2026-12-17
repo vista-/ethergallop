@@ -13,7 +13,8 @@
 static const char *TAG = "netdiag/ext_ip";
 
 #define MAX_HTTP_OUTPUT_BUFFER 256
-#define EXTERNAL_API_IPV4 "http://4.ident.me"
+#define EXTERNAL_API_IPV4 "http://api4.ipify.org"
+#define EXTERNAL_API_IPV6 "http://api6.ipify.org"
 
 typedef struct {
     char *buffer;
@@ -105,7 +106,7 @@ void get_ext_ip_ipv6(netdiag_ext_ip_result_t *out)
     netdiag_ext_ip_result_t result = {0};
     struct addrinfo hints = {.ai_family = AF_INET6, .ai_socktype = SOCK_STREAM};
     struct addrinfo *res = NULL;
-    int rc = getaddrinfo("6.ident.me", "80", &hints, &res);
+    int rc = getaddrinfo(EXTERNAL_API_IPV6, "80", &hints, &res);
     if (rc != 0) {
         result.status = TEST_DNS;
         goto done;
@@ -119,7 +120,7 @@ void get_ext_ip_ipv6(netdiag_ext_ip_result_t *out)
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     if (connect(sock, res->ai_addr, res->ai_addrlen) == 0) {
-        static const char request[] = "GET / HTTP/1.0\r\nHost: 6.ident.me\r\nConnection: close\r\n\r\n";
+        static const char request[] = "GET / HTTP/1.0\r\nHost: " EXTERNAL_API_IPV6 "\r\nConnection: close\r\n\r\n";
         if (send(sock, request, sizeof(request) - 1, 0) == sizeof(request) - 1) {
             char response[512];
             size_t used = 0;

@@ -21,7 +21,7 @@ Both S3 presets include BLE, capture and [OTA](ota.md). P4 runs wired diagnostic
 1. Print the firmware version. Use the exact Git tag on HEAD, otherwise `v0.0.0-` plus `git rev-parse --short=7 HEAD`. Fail generation without a revision. Regenerate on incremental builds. BLE reports the same value. Inspect S3 OTA state before peripheral setup.
 2. Initialize the TCP/IP stack and default event loop once, create the default Ethernet netif, install the selected driver and attach glue. On S3, install passive capture after attach and before starting traffic.
 3. Start [connectivity](connectivity.md) with listeners ready before starting Ethernet. Downstream subscribers can join after link or address acquisition. Do not block boot on cable, DHCP or internet access.
-4. Start LLDP here on P4. Start PTP, automatic diagnostics and route probing in that order on both. On S3 start BLE after its report sources exist, load identity before the first LLDP transmission, then start LLDP.
+4. Start LLDP here on P4. Start PTP, automatic diagnostics and route probing in that order on both. On S3, diagnostics initializes NVS and loads [test targets](diagnostics.md#target-selection) before starting its workers. Start BLE after its report sources exist, load identity before the first LLDP transmission, then start LLDP.
 5. Start the [console](console.md). Complete S3 OTA verification or baseline initialization as specified in [OTA](ota.md).
 
 Checked startup failures are fatal. Pending verification adds rollback handling. **Baseline gap** — `app_main` ignores the PTP start result and some initializers abort internally. Characterize those paths before changing which failures block boot.

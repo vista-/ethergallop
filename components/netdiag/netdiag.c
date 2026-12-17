@@ -121,7 +121,8 @@ static void log_family(bool ipv6, const netdiag_family_t *report)
                  report->captive_portal == NETDIAG_CAPTIVE_DETECTED       ? "detected"
                  : report->captive_portal == NETDIAG_CAPTIVE_NOT_DETECTED ? "not detected"
                                                                           : "unknown");
-    static const char *const labels[] = {"gateway", "Cloudflare", "Google"};
+    const char *labels[] = {"gateway", ipv6 ? report->targets.ping_ipv6 : report->targets.ping_ipv4,
+                            report->targets.dns_tcp_host};
     for (unsigned i = 0; i < PING_COUNT; ++i) {
         const netdiag_ping_result_t *p = &report->ping[i];
         if (p->status != TEST_DONE) continue;
@@ -132,7 +133,7 @@ static void log_family(bool ipv6, const netdiag_family_t *report)
                  p->jitter_ms);
     }
     if (report->tcp.status == TEST_DONE)
-        ESP_LOGI(TAG, "TCP google.com:80 %s (%.1f ms)", report->tcp.ok ? "OK" : "FAILED",
+        ESP_LOGI(TAG, "TCP %s:80 %s (%.1f ms)", report->targets.dns_tcp_host, report->tcp.ok ? "OK" : "FAILED",
                  report->tcp.connect_ms);
     if (report->stun.status == TEST_DONE)
         ESP_LOGI(TAG, "STUN: %" PRIu32 "/%" PRIu32 " replies, loss %.1f%%, out of order %.1f%%",
@@ -165,6 +166,7 @@ static void run_family(bool ipv6, uint32_t *sequence)
         .run_id = *sequence,
         .started_ms = esp_timer_get_time() / 1000,
     };
+    netdiag_copy_targets(&pass.targets);
     ping_session_t *sessions[PING_COUNT] = {0};
     const char *router = ipv6 ? (detail.ra_router_valid ? detail.ra_router : NULL) : gateway;
     sessions[PING_GATEWAY] =
@@ -175,18 +177,18 @@ static void run_family(bool ipv6, uint32_t *sequence)
         pass.captive_portal = netdiag_detect_captive_portal();
         pass.portal_status = TEST_DONE;
         if (pass.captive_portal == NETDIAG_CAPTIVE_DETECTED) {
-            pass.ping[PING_CLOUDFLARE].status = pass.ping[PING_GOOGLE].status = TEST_CAPTIVE;
+            pass.ping[PING_DIRECT].status = pass.ping[PING_HOST].status = TEST_CAPTIVE;
             pass.tcp.status = pass.stun.status = pass.external.status = pass.pmtud.status = TEST_CAPTIVE;
             publish(ipv6, &pass);
             goto collect;
         }
     }
-    sessions[PING_CLOUDFLARE] =
-        launch_ping(ipv6, &pass, PING_CLOUDFLARE, ipv6 ? "2606:4700:4700::1111" : "1.1.1.1", 0);
-    sessions[PING_GOOGLE] = launch_ping(ipv6, &pass, PING_GOOGLE, "google.com", 0);
+    const char *direct = ipv6 ? pass.targets.ping_ipv6 : pass.targets.ping_ipv4;
+    sessions[PING_DIRECT] = launch_ping(ipv6, &pass, PING_DIRECT, direct, 0);
+    sessions[PING_HOST] = launch_ping(ipv6, &pass, PING_HOST, pass.targets.dns_tcp_host, 0);
     pass.tcp.status = TEST_RUNNING;
     if (!publish(ipv6, &pass)) goto collect;
-    tcp_connect_test("google.com", 80, ipv6, &pass.tcp);
+    tcp_connect_test(pass.targets.dns_tcp_host, 80, ipv6, &pass.tcp);
     if (!ipv6) {
         pass.stun.status = TEST_RUNNING;
         if (!publish(ipv6, &pass)) goto collect;
@@ -257,6 +259,10 @@ static void connect_event_handler(connect_event_t event, void *ctx)
 
 esp_err_t netdiag_start(void)
 {
+#if CONFIG_IDF_TARGET_ESP32S3
+    esp_err_t load = netdiag_load_targets();
+    if (load != ESP_OK) return load;
+#endif
     esp_err_t err = ESP_ERR_NO_MEM;
     for (uintptr_t i = 0; i < 2; ++i) {
         if (xTaskCreate(netdiag_task, i ? "netdiag6" : "netdiag4", 8192, (void *)i, 5, &s_workers[i]) !=

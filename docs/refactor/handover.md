@@ -2,7 +2,7 @@
 
 **Decision from the owner** — Coordinate the S3 firmware and app cutover. Neither side needs to support the previous version. Ship one protocol per release. Keep a matched previous pair available for recovery.
 
-**Agreed contract** — Report v3 uses [Protocol Buffers](../../protocol/report.proto) and is the only report protocol for the coordinated release. Give each screen independently replaceable results, make test progress explicit and report whether Ethernet is enabled. Keep the existing command, capture and OTA formats. Use these [shared bytes and examples](fixtures/report-v3.json) for firmware and app tests. The eight sections in the initial sync are ordered by ID in the fixture. The app must also accept interleaving. This contract supersedes v2-only rules. [Report v2](specs/report.md) documents the baseline.
+**Agreed contract** — Report v3 uses [Protocol Buffers](../../protocol/report.proto) and is the only report protocol for the coordinated release. Give each screen independently replaceable results, make test progress explicit and report whether Ethernet is enabled. Keep the existing command, capture and OTA formats. Use these [shared bytes and examples](fixtures/report-v3.json) for firmware and app tests. The eight sections in the initial sync are ordered by ID in the fixture. The app must also accept interleaving. This contract supersedes v2-only rules. [Report v2](../specs/report.md) documents the baseline.
 
 ## Limitations at b1d6014 and migration decisions
 
@@ -12,11 +12,11 @@
 | `netdiag_report_t` has one whole-second start time for both families. Ping setup can yield `ran=true` with zero packets. TCP and STUN can return on DNS failure with `ran=false`. Portal `unknown` also represents the initial value. | The app cannot reliably tell a new run from an old one, waiting from skipped, or local failure from a completed measurement. | Give each family its own run identity and start time. Replace ambiguous progress flags in v3. |
 | `connect_set_link` in `components/connect/connect.c` changes the driver state even without a carrier transition. The report only exposes `linkUp`. | After reconnect, a disabled port looks like an unplugged cable. | Report administrative and physical state separately, including changes while unplugged. This field alone would not justify a version bump. |
 
-The primary speed gain to test is fewer bytes and fewer round trips before the **first useful result**. For example, an illustrative 4096-byte v2 snapshot needs 512 chunk requests at MTU 23 or 9 at MTU 517. A 240-byte v3 section needs 24 or 1 notifications respectively with the header below. These examples illustrate framing costs. See the [measured fixture sizes](verification.md). Measure actual phone delivery times on both S3 profiles. Check the [independent diagnostic workers](specs/diagnostics.md) separately from transfer costs.
+The primary speed gain to test is fewer bytes and fewer round trips before the **first useful result**. For example, an illustrative 4096-byte v2 snapshot needs 512 chunk requests at MTU 23 or 9 at MTU 517. A 240-byte v3 section needs 24 or 1 notifications respectively with the header below. These examples illustrate framing costs. See the [measured fixture sizes](verification.md). Measure actual phone delivery times on both S3 profiles. Check the [independent diagnostic workers](../specs/diagnostics.md) separately from transfer costs.
 
 ## GATT changes
 
-Use the [existing UUID prefix and security rules](specs/ble.md). Keep advertising service `01`. A characteristic UUID identifies a changed interface before the app attempts to parse its bytes. The leading byte identifies the payload version. Firmware Git tags are display values.
+Use the [existing UUID prefix and security rules](../specs/ble.md). Keep advertising service `01`. A characteristic UUID identifies a changed interface before the app attempts to parse its bytes. The leading byte identifies the payload version. Firmware Git tags are display values.
 
 | Suffix | Cutover behavior |
 | --- | --- |
@@ -24,8 +24,8 @@ Use the [existing UUID prefix and security rules](specs/ble.md). Keep advertisin
 | `0C` Report v3 | New notify-only characteristic under `01`. Sends the binary frames below. |
 | `0D` Refresh v3 | New acknowledged write under `01`. Exactly two bytes, version `03` and section ID. ID zero requests all sections. |
 | `03` Command | Keep existing UTF-8 commands. `get_identity` requests the identity section. ATT success still means accepted. |
-| `05` and `06` | Keep [capture v1](specs/capture.md) status, framing, sequence and drop accounting. |
-| `07` through `0B` | Keep [OTA](specs/ota.md) and [compressed OTA](specs/compression.md) unchanged, including confirmation, hash, resume and rollback. |
+| `05` and `06` | Keep [capture v1](../specs/capture.md) status, framing, sequence and drop accounting. |
+| `07` through `0B` | Keep [OTA](../specs/ota.md) and [compressed OTA](../specs/compression.md) unchanged, including confirmation, hash, resume and rollback. |
 
 Discover on every connection and after Service Changed. Verify suffixes and properties before commands. Require the current encrypted, authenticated, bonded connection for refresh and every notification. Subscribe to `0C`, then write `03 00` once. The explicit refresh also works when subscription restoration precedes authentication. A successful refresh write queues a resend, including unchanged sections. An all-sections refresh must deliver all eight, including explicit clears, so the app can detect a missing section. Reject wrong size, version, unknown section, missing authorization or absent subscription. Reuse existing ATT error conventions. Do not retry malformed requests.
 
@@ -56,10 +56,10 @@ Each section is a complete replacement. The number in the header matches the fie
 | ID | Choice | Interpretation |
 | --- | --- | --- |
 | 1 | connection | Enabled, carrier, link ID and per-family address IDs. Absent DHCP means no usable lease. Prefix lengths have presence. |
-| 2 | identity | Device, board and firmware names. |
+| 2 | identity | Device name, board and firmware versions, [Ethernet MAC](../specs/report.md#ethernet-mac) and diagnostic targets. No PIN. |
 | 3, 4 | ipv4, ipv6 | One family pass per section. Only IPv4 includes portal and STUN. |
 | 5 | options | Address ID and ordered, repeatable DHCP options. Present with zero entries is distinct from clear. Render bytes as hex if needed. Truncation means original length exceeds byte count. |
-| 6 | lldp | Link ID, neighbor TTL, observed text bytes and optional PVID. Decode untrusted text with replacement for malformed UTF-8. |
+| 6 | lldp | Link ID, neighbor TTL, observed text bytes including [VLAN name](../specs/report.md#lldp-vlan-name) (empty if absent) and optional PVID. Decode untrusted text with replacement for malformed UTF-8. |
 | 7 | route | Link ID, run ID and current route including all completed hops. Preserve order and MTR round. |
 | 8 | ptp | IPv4 address ID, states, master data, counters and timing estimates. Render clock IDs as 16 hex digits. Keep 64-bit nanoseconds exact, including above 2^53. Optional timing values, master, GM and announce presence replace separate validity flags. Profile is default for transportSpecific zero and unsupported otherwise. |
 
@@ -72,7 +72,7 @@ Send connection first and identity next on initial sync. Prioritize newly availa
 - Keep family `state` values `pending`, `complete` and `notApplicable`. Each family carries `addressId`, `runId` and `startedMs` (integer milliseconds since boot, absent before a run). Remove the shared `netdiag.uptimeS`. Increase `runId` for each actual family pass and each route job, including repeats on the same target. Coalesced triggers do not create phantom runs. Use zero before a run. A family with no usable address reports `notApplicable`, zero address and run IDs, absent start time and no test objects. For a usable address awaiting its first pass, use `pending`, zero run ID, absent start time and waiting tests.
 - Replace each test's `ran` with `state`. Use `waiting` until started, `running` during the test, `done` for a completed observation, `failed` when no trustworthy measurement could be obtained and `skipped` for a test deliberately omitted. Include a stable `reason` for failed or skipped tests, otherwise unspecified. Failure reasons are `dns`, `setup`, `timeout` or `io`. Skip reasons are `noGateway` or `captivePortal`. Preserve existing numeric error values where available. Treat unknown reasons generically.
 - For `done` use the measured fields in the schema. TCP retains `ok`. Successful external IP and PMTU measurements use `done` and failures use `failed`. Decode external IP and route target bytes as observed text. Derive family configuration from a nonzero address ID. Three sent pings and zero replies is a completed loss measurement. A refused TCP connection can be a completed negative result. DNS failure before opening a socket is a failed test. Omit unavailable measurements instead of fabricating zero values. Preserve `pmtud.error` on failure.
-- Replace the bare `captivePortal` string with an object containing `state`, `reason` and `verdict`. Omit the verdict while waiting or running. A completed classification can yield `unknown`. Keep `detected` and `notDetected` and the existing [early-exit rules](specs/portal.md).
+- Replace the bare `captivePortal` string with an object containing `state`, `reason` and `verdict`. Omit the verdict while waiting or running. A completed classification can yield `unknown`. Keep `detected` and `notDetected` and the existing [early-exit rules](../specs/portal.md).
 - Replace the whole family atomically after validation. A new run clears just its own old measurements. Keep finished rows visible during the rest of the pass. A complete family has no waiting or running tests.
 
 ### Delivery and recovery
@@ -91,8 +91,8 @@ Send connection first and identity next on initial sync. Prioritize newly availa
 
 ## Coordinated delivery and acceptance
 
-1. Record the [v2 phone baseline](specs/companion.md) with the old pair before replacing either endpoint. The owner's approximately 4 s IPv4 and 8 s IPv6 share one uptime origin. Compare first rendered measurement, final result, bytes transferred, failed transfers and memory use on both S3 profiles.
-2. Maintain shared examples for discovery, refresh, fragmentation, every section, each test state and reason, invalidation and recovery. Update the [BLE](specs/ble.md) and [report](specs/report.md) specs in the same change. Firmware encodes and the companion decodes the same fixture bytes. Test MTUs 23 and 517, split varints and UTF-8, corruption, wrap, duplicate frames, missing final notifications and stale connections.
+1. Record the [v2 phone baseline](../specs/companion.md) with the old pair before replacing either endpoint. The owner's approximately 4 s IPv4 and 8 s IPv6 share one uptime origin. Compare first rendered measurement, final result, bytes transferred, failed transfers and memory use on both S3 profiles.
+2. Maintain shared examples for discovery, refresh, fragmentation, every section, each test state and reason, invalidation and recovery. Update the [BLE](../specs/ble.md) and [report](../specs/report.md) specs in the same change. Firmware encodes and the companion decodes the same fixture bytes. Test MTUs 23 and 517, split varints and UTF-8, corruption, wrap, duplicate frames, missing final notifications and stale connections.
 3. Exercise delayed DHCP, slow portal, independent family completion, repeated runs, same-address reacquisition, unplug during transfer and administrative off/on without a cable. Verify PTP and MTR updates never restart an unrelated download. Repeat with capture pressure. Verify first measurements render earlier on matched slow fixtures and final results remain correct.
 4. Release the matched pair together. Where upgrading over BLE, use the existing app to transfer and activate the new firmware before switching apps. After reboot, use the matched new app to rediscover, verify identity and boot confirmation and check retained bonds. Keep a serial recovery path. On a mismatched pair show an incompatibility message where the app can detect it and prevent operational writes. Do not implement fallback parsing or dual publication.
 5. Exercise automatic rollback to old firmware, then restore the matched old app. Confirm recovery without erasing NVS. A new app discovering old firmware after rollback must stay in the incompatible state. Verify P4 console and wired diagnostics are unaffected.

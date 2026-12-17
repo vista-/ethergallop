@@ -12,6 +12,7 @@ extern "C" {
 #define LLDP_SYSTEM_NAME_MAX 31
 #define LLDP_NEIGHBOR_SYSTEM_DESC_MAX 127
 #define LLDP_NEIGHBOR_PORT_DESC_MAX 63
+#define LLDP_VLAN_NAME_MAX 32
 
 typedef struct {
     uint32_t link_id;
@@ -22,6 +23,8 @@ typedef struct {
     char port_description[LLDP_NEIGHBOR_PORT_DESC_MAX + 1];
     bool pvid_present;
     uint16_t pvid;
+    uint8_t vlan_name_len;
+    uint8_t vlan_name[LLDP_VLAN_NAME_MAX];
 } lldp_neighbor_t;
 
 typedef void (*lldp_neighbor_cb_t)(void *ctx);

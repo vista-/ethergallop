@@ -22,6 +22,10 @@ message Identity {
   string device_name = 1;
   string board_version = 2;
   string firmware_version = 3;
+  string ping_ipv4 = 4;
+  string ping_ipv6 = 5;
+  string dns_tcp_host = 6;
+  bytes ethernet_mac = 7; // Six octets in Ethernet transmission order.
 }
 
 message Connection {
@@ -84,6 +88,7 @@ message Neighbor {
   bytes system_description = 4;
   bytes port_description = 5;
   optional uint32 pvid = 6;
+  bytes vlan_name = 7; // Empty if no valid IEEE 802.1 VLAN Name TLV.
 }
 
 enum TestState {
@@ -124,6 +129,8 @@ message Family {
   PathMtu pmtud = 10;
   Portal captive_portal = 11; // IPv4 only
   Probes stun = 12; // IPv4 only
+  string ping_target = 13;
+  string dns_tcp_host = 14;
 }
 
 // Measurements apply only when DONE. STUN also reports reordering.

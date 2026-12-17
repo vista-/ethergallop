@@ -112,26 +112,31 @@ static void lldp_publish_neighbor(const lldp_neighbor_t *neighbor)
 /* ============================================================
  * RX: TLV walk / parse
  * ============================================================ */
-static void parse_org_specific(const uint8_t *tlv, uint16_t tlv_len, lldp_neighbor_t *neighbor)
+static const lldp_org_specific_hdr_t *ieee8021_tlv(const lldp_tlv_t *tlv)
 {
-    if (tlv_len < sizeof(lldp_org_specific_hdr_t)) return;
-    const lldp_org_specific_hdr_t *org = (const lldp_org_specific_hdr_t *)tlv;
-    if (!(org->oui[0] == 0x00 && org->oui[1] == 0x80 && org->oui[2] == 0xC2)) return; // not IEEE 802.1
+    if (tlv->type != LLDP_TLV_ORG_SPECIFIC || tlv->length < sizeof(lldp_org_specific_hdr_t)) return NULL;
+    const lldp_org_specific_hdr_t *org = (const lldp_org_specific_hdr_t *)tlv->value;
+    return org->oui[0] == 0x00 && org->oui[1] == 0x80 && org->oui[2] == 0xc2 ? org : NULL;
+}
 
-    uint16_t body_len = tlv_len - sizeof(lldp_org_specific_hdr_t);
-    const uint8_t *body = org->data;
-
-    if (org->subtype == IEEE8021_SUBTYPE_PORT_VLAN_ID && body_len >= sizeof(ieee8021_port_vlan_id_t)) {
-        const ieee8021_port_vlan_id_t *pvid_tlv = (const ieee8021_port_vlan_id_t *)body;
-        neighbor->pvid = ntohs(pvid_tlv->pvid);
-        neighbor->pvid_present = true;
-        ESP_LOGI(TAG, "LLDP Native/Untagged VLAN (PVID): %u", neighbor->pvid);
-    } else if (org->subtype == IEEE8021_SUBTYPE_VLAN_NAME && body_len >= sizeof(ieee8021_vlan_name_t)) {
-        const ieee8021_vlan_name_t *vname = (const ieee8021_vlan_name_t *)body;
-        char name[33] = {0};
-        int n = vname->name_len < (int)sizeof(name) - 1 ? vname->name_len : (int)sizeof(name) - 1;
-        if (body_len >= sizeof(ieee8021_vlan_name_t) + n) memcpy(name, vname->name, n);
-        ESP_LOGI(TAG, "LLDP VLAN %u present on port: \"%s\"", ntohs(vname->vid), name);
+// The PVID can follow the names. Prefer its name, falling back to the first valid one.
+static void parse_vlan_names(lldp_reader_t reader, lldp_neighbor_t *neighbor)
+{
+    lldp_tlv_t tlv;
+    while (lldp_next(&reader, &tlv) && tlv.type != LLDP_TLV_END) {
+        const lldp_org_specific_hdr_t *org = ieee8021_tlv(&tlv);
+        if (!org || org->subtype != IEEE8021_SUBTYPE_VLAN_NAME) continue;
+        const ieee8021_vlan_name_t *vname = (const ieee8021_vlan_name_t *)org->data;
+        size_t header = sizeof(*org) + sizeof(*vname);
+        if (tlv.length < header || !vname->name_len || vname->name_len > sizeof(neighbor->vlan_name) ||
+            tlv.length != header + vname->name_len) continue;
+        uint16_t vid = ntohs(vname->vid);
+        ESP_LOGI(TAG, "LLDP VLAN %u present on port: \"%.*s\"", vid, (int)vname->name_len,
+                 (const char *)vname->name);
+        if (!neighbor->vlan_name_len || (neighbor->pvid_present && vid == neighbor->pvid)) {
+            neighbor->vlan_name_len = vname->name_len;
+            memcpy(neighbor->vlan_name, vname->name, vname->name_len);
+        }
     }
 }
 
@@ -142,6 +147,7 @@ static void process_lldpdu(const uint8_t *buf, int len)
     bool have_port = false;
     bool have_ttl = false;
     lldp_reader_t r = { .data = buf, .remaining = len };
+    lldp_reader_t frame = r;
 
     lldp_tlv_t tlv;
     while (lldp_next(&r, &tlv)) {
@@ -183,9 +189,17 @@ static void process_lldpdu(const uint8_t *buf, int len)
                 ESP_LOGI(TAG, "LLDP System Description: %s", neighbor.system_description);
                 break;
             }
-            case LLDP_TLV_ORG_SPECIFIC:
-                parse_org_specific(tlv.value, tlv.length, &neighbor);
+            case LLDP_TLV_ORG_SPECIFIC: {
+                const lldp_org_specific_hdr_t *org = ieee8021_tlv(&tlv);
+                if (org && org->subtype == IEEE8021_SUBTYPE_PORT_VLAN_ID &&
+                    tlv.length >= sizeof(*org) + sizeof(ieee8021_port_vlan_id_t)) {
+                    const ieee8021_port_vlan_id_t *vlan = (const ieee8021_port_vlan_id_t *)org->data;
+                    neighbor.pvid = ntohs(vlan->pvid);
+                    neighbor.pvid_present = true;
+                    ESP_LOGI(TAG, "LLDP Native/Untagged VLAN (PVID): %u", neighbor.pvid);
+                }
                 break;
+            }
             default:
                 break; // chassis ID, port ID, TTL, mgmt addr -- not requested
         }
@@ -195,6 +209,7 @@ static void process_lldpdu(const uint8_t *buf, int len)
         if (neighbor.ttl_s == 0) {
             lldp_clear_neighbor();
         } else {
+            parse_vlan_names(frame, &neighbor);
             neighbor.valid = true;
             lldp_publish_neighbor(&neighbor);
         }

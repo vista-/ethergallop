@@ -81,6 +81,10 @@ typedef struct _eg_Identity {
     char device_name[32];
     char board_version[32];
     char firmware_version[256];
+    char ping_ipv4[16];
+    char ping_ipv6[46];
+    char dns_tcp_host[254];
+    pb_byte_t ethernet_mac[6]; /* Six octets in Ethernet transmission order. */
 } eg_Identity;
 
 typedef struct _eg_Lease {
@@ -146,6 +150,7 @@ typedef struct _eg_Options {
 typedef PB_BYTES_ARRAY_T(63) eg_Neighbor_system_name_t;
 typedef PB_BYTES_ARRAY_T(127) eg_Neighbor_system_description_t;
 typedef PB_BYTES_ARRAY_T(63) eg_Neighbor_port_description_t;
+typedef PB_BYTES_ARRAY_T(32) eg_Neighbor_vlan_name_t;
 typedef struct _eg_Neighbor {
     uint32_t link_id;
     uint32_t ttl_s;
@@ -154,6 +159,7 @@ typedef struct _eg_Neighbor {
     eg_Neighbor_port_description_t port_description;
     bool has_pvid;
     uint32_t pvid;
+    eg_Neighbor_vlan_name_t vlan_name; /* Empty if no valid IEEE 802.1 VLAN Name TLV. */
 } eg_Neighbor;
 
 /* Measurements apply only when DONE. STUN also reports reordering. */
@@ -222,6 +228,8 @@ typedef struct _eg_Family {
     eg_Portal captive_portal; /* IPv4 only */
     bool has_stun;
     eg_Probes stun; /* IPv4 only */
+    char ping_target[46];
+    char dns_tcp_host[254];
 } eg_Family;
 
 typedef struct _eg_Hop {
@@ -389,15 +397,15 @@ extern "C" {
 
 /* Initializer values for message structs */
 #define eg_Section_init_default                  {0, {eg_Connection_init_default}}
-#define eg_Identity_init_default                 {"", "", ""}
+#define eg_Identity_init_default                 {"", "", "", "", "", "", {0}}
 #define eg_Connection_init_default               {0, 0, 0, false, eg_Ipv4_init_default, false, eg_Ipv6_init_default}
 #define eg_Ipv4_init_default                     {0, false, eg_Lease_init_default}
 #define eg_Lease_init_default                    {"", "", "", "", "", 0, 0, 0, 0, 0}
 #define eg_Ipv6_init_default                     {0, "", false, 0, "", false, 0, 0, "", 0, 0, 0, 0, "", ""}
 #define eg_Options_init_default                  {0, 0, {eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default, eg_DhcpOption_init_default}}
 #define eg_DhcpOption_init_default               {0, 0, {0, {0}}}
-#define eg_Neighbor_init_default                 {0, 0, {0, {0}}, {0, {0}}, {0, {0}}, false, 0}
-#define eg_Family_init_default                   {_eg_Family_State_MIN, 0, 0, false, 0, false, eg_Probes_init_default, false, eg_Probes_init_default, false, eg_Probes_init_default, false, eg_Tcp_init_default, false, eg_ExternalIp_init_default, false, eg_PathMtu_init_default, false, eg_Portal_init_default, false, eg_Probes_init_default}
+#define eg_Neighbor_init_default                 {0, 0, {0, {0}}, {0, {0}}, {0, {0}}, false, 0, {0, {0}}}
+#define eg_Family_init_default                   {_eg_Family_State_MIN, 0, 0, false, 0, false, eg_Probes_init_default, false, eg_Probes_init_default, false, eg_Probes_init_default, false, eg_Tcp_init_default, false, eg_ExternalIp_init_default, false, eg_PathMtu_init_default, false, eg_Portal_init_default, false, eg_Probes_init_default, "", ""}
 #define eg_Probes_init_default                   {_eg_TestState_MIN, _eg_Reason_MIN, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define eg_Tcp_init_default                      {_eg_TestState_MIN, _eg_Reason_MIN, 0, 0, 0}
 #define eg_ExternalIp_init_default               {_eg_TestState_MIN, _eg_Reason_MIN, {0, {0}}}
@@ -408,15 +416,15 @@ extern "C" {
 #define eg_Ptp_init_default                      {0, _eg_Ptp_State_MIN, 0, 0, 0, {0, {0}}, false, {0, {0}}, false, {0, {0}}, 0, 0, 0, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, 0, "", false, eg_Announce_init_default}
 #define eg_Announce_init_default                 {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define eg_Section_init_zero                     {0, {eg_Connection_init_zero}}
-#define eg_Identity_init_zero                    {"", "", ""}
+#define eg_Identity_init_zero                    {"", "", "", "", "", "", {0}}
 #define eg_Connection_init_zero                  {0, 0, 0, false, eg_Ipv4_init_zero, false, eg_Ipv6_init_zero}
 #define eg_Ipv4_init_zero                        {0, false, eg_Lease_init_zero}
 #define eg_Lease_init_zero                       {"", "", "", "", "", 0, 0, 0, 0, 0}
 #define eg_Ipv6_init_zero                        {0, "", false, 0, "", false, 0, 0, "", 0, 0, 0, 0, "", ""}
 #define eg_Options_init_zero                     {0, 0, {eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero, eg_DhcpOption_init_zero}}
 #define eg_DhcpOption_init_zero                  {0, 0, {0, {0}}}
-#define eg_Neighbor_init_zero                    {0, 0, {0, {0}}, {0, {0}}, {0, {0}}, false, 0}
-#define eg_Family_init_zero                      {_eg_Family_State_MIN, 0, 0, false, 0, false, eg_Probes_init_zero, false, eg_Probes_init_zero, false, eg_Probes_init_zero, false, eg_Tcp_init_zero, false, eg_ExternalIp_init_zero, false, eg_PathMtu_init_zero, false, eg_Portal_init_zero, false, eg_Probes_init_zero}
+#define eg_Neighbor_init_zero                    {0, 0, {0, {0}}, {0, {0}}, {0, {0}}, false, 0, {0, {0}}}
+#define eg_Family_init_zero                      {_eg_Family_State_MIN, 0, 0, false, 0, false, eg_Probes_init_zero, false, eg_Probes_init_zero, false, eg_Probes_init_zero, false, eg_Tcp_init_zero, false, eg_ExternalIp_init_zero, false, eg_PathMtu_init_zero, false, eg_Portal_init_zero, false, eg_Probes_init_zero, "", ""}
 #define eg_Probes_init_zero                      {_eg_TestState_MIN, _eg_Reason_MIN, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define eg_Tcp_init_zero                         {_eg_TestState_MIN, _eg_Reason_MIN, 0, 0, 0}
 #define eg_ExternalIp_init_zero                  {_eg_TestState_MIN, _eg_Reason_MIN, {0, {0}}}
@@ -431,6 +439,10 @@ extern "C" {
 #define eg_Identity_device_name_tag              1
 #define eg_Identity_board_version_tag            2
 #define eg_Identity_firmware_version_tag         3
+#define eg_Identity_ping_ipv4_tag                4
+#define eg_Identity_ping_ipv6_tag                5
+#define eg_Identity_dns_tcp_host_tag             6
+#define eg_Identity_ethernet_mac_tag             7
 #define eg_Lease_ip_tag                          1
 #define eg_Lease_gateway_tag                     2
 #define eg_Lease_netmask_tag                     3
@@ -472,6 +484,7 @@ extern "C" {
 #define eg_Neighbor_system_description_tag       4
 #define eg_Neighbor_port_description_tag         5
 #define eg_Neighbor_pvid_tag                     6
+#define eg_Neighbor_vlan_name_tag                7
 #define eg_Probes_state_tag                      1
 #define eg_Probes_reason_tag                     2
 #define eg_Probes_sent_tag                       3
@@ -510,6 +523,8 @@ extern "C" {
 #define eg_Family_pmtud_tag                      10
 #define eg_Family_captive_portal_tag             11
 #define eg_Family_stun_tag                       12
+#define eg_Family_ping_target_tag                13
+#define eg_Family_dns_tcp_host_tag               14
 #define eg_Hop_ttl_tag                           1
 #define eg_Hop_status_tag                        2
 #define eg_Hop_responder_tag                     3
@@ -593,7 +608,11 @@ X(a, STATIC,   ONEOF,    BOOL,     (payload,clear,payload.clear),   9)
 #define eg_Identity_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, STRING,   device_name,       1) \
 X(a, STATIC,   SINGULAR, STRING,   board_version,     2) \
-X(a, STATIC,   SINGULAR, STRING,   firmware_version,   3)
+X(a, STATIC,   SINGULAR, STRING,   firmware_version,   3) \
+X(a, STATIC,   SINGULAR, STRING,   ping_ipv4,         4) \
+X(a, STATIC,   SINGULAR, STRING,   ping_ipv6,         5) \
+X(a, STATIC,   SINGULAR, STRING,   dns_tcp_host,      6) \
+X(a, STATIC,   SINGULAR, FIXED_LENGTH_BYTES, ethernet_mac,      7)
 #define eg_Identity_CALLBACK NULL
 #define eg_Identity_DEFAULT NULL
 
@@ -666,7 +685,8 @@ X(a, STATIC,   SINGULAR, UINT32,   ttl_s,             2) \
 X(a, STATIC,   SINGULAR, BYTES,    system_name,       3) \
 X(a, STATIC,   SINGULAR, BYTES,    system_description,   4) \
 X(a, STATIC,   SINGULAR, BYTES,    port_description,   5) \
-X(a, STATIC,   OPTIONAL, UINT32,   pvid,              6)
+X(a, STATIC,   OPTIONAL, UINT32,   pvid,              6) \
+X(a, STATIC,   SINGULAR, BYTES,    vlan_name,         7)
 #define eg_Neighbor_CALLBACK NULL
 #define eg_Neighbor_DEFAULT NULL
 
@@ -682,7 +702,9 @@ X(a, STATIC,   OPTIONAL, MESSAGE,  tcp_google80,      8) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  external_ip,       9) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  pmtud,            10) \
 X(a, STATIC,   OPTIONAL, MESSAGE,  captive_portal,   11) \
-X(a, STATIC,   OPTIONAL, MESSAGE,  stun,             12)
+X(a, STATIC,   OPTIONAL, MESSAGE,  stun,             12) \
+X(a, STATIC,   SINGULAR, STRING,   ping_target,      13) \
+X(a, STATIC,   SINGULAR, STRING,   dns_tcp_host,     14)
 #define eg_Family_CALLBACK NULL
 #define eg_Family_DEFAULT NULL
 #define eg_Family_ping_gateway_MSGTYPE eg_Probes
@@ -853,13 +875,13 @@ extern const pb_msgdesc_t eg_Announce_msg;
 #define eg_Connection_size                       397
 #define eg_DhcpOption_size                       46
 #define eg_ExternalIp_size                       45
-#define eg_Family_size                           333
+#define eg_Family_size                           636
 #define eg_Hop_size                              66
-#define eg_Identity_size                         324
+#define eg_Identity_size                         652
 #define eg_Ipv4_size                             115
 #define eg_Ipv6_size                             267
 #define eg_Lease_size                            107
-#define eg_Neighbor_size                         277
+#define eg_Neighbor_size                         311
 #define eg_Options_size                          774
 #define eg_PathMtu_size                          16
 #define eg_Portal_size                           6

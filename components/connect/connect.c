@@ -101,6 +101,7 @@ static void refresh_ipv6_router_and_dns(void)
         s_ipv6_detail.ra_router_valid = false;
         s_ipv6_detail.ra_router[0] = '\0';
         s_ipv6_detail.ra_router_lifetime_s = 0;
+        s_ipv6_detail.ra_router_scope_id = 0;
         changed = true;
     }
     portEXIT_CRITICAL(&s_state_mux);
@@ -483,6 +484,30 @@ static bool decode_ra(uint8_t *packet, size_t length, icmp6_ra_hdr_t *ra)
     return ip6_chksum_pseudo(&payload, IP6_NEXTH_ICMP6, plen, &source, &destination) == 0;
 }
 
+static bool update_ra_locked(const icmp6_ra_hdr_t *ra, const char *source, uint8_t scope_id)
+{
+    connect_ipv6_detail_t *detail = &s_ipv6_detail;
+    bool managed = ra->flags & ND_RA_FLAG_M;
+    bool other = ra->flags & ND_RA_FLAG_O;
+    bool changed = !detail->ra_seen || detail->ra_managed != managed || detail->ra_other != other;
+    detail->ra_seen = true;
+    detail->ra_managed = managed;
+    detail->ra_other = other;
+
+    uint16_t lifetime = ntohs(ra->router_lifetime);
+    bool same_router = detail->ra_router_scope_id == scope_id && strcmp(detail->ra_router, source) == 0;
+    // RFC 4861 §6.3.4: a zero lifetime withdraws only the advertising router.
+    if (!lifetime && !same_router) return changed;
+
+    changed = changed || !same_router || detail->ra_router_lifetime_s != lifetime;
+    detail->ra_router_lifetime_s = lifetime;
+    detail->ra_router_valid = lifetime > 0;
+    detail->ra_router_scope_id = lifetime ? scope_id : 0;
+    strlcpy(detail->ra_router, lifetime ? source : "", sizeof(detail->ra_router));
+    s_ra_expiry_tick = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)lifetime * 1000U);
+    return changed;
+}
+
 static void ra_task(void *arg)
 {
     (void)arg;
@@ -509,33 +534,13 @@ static void ra_task(void *arg)
         refresh_ipv6_router_and_dns();
         icmp6_ra_hdr_t ra;
         if (n < 0 || !decode_ra(buf, (size_t)n, &ra)) continue;
-        bool m_bit = ra.flags & ND_RA_FLAG_M;
-        bool o_bit = ra.flags & ND_RA_FLAG_O;
 
         char addrstr[46];
         int ifindex = esp_netif_get_netif_impl_index(s_eth_netif);
         if (ifindex <= 0 || src.sin6_scope_id != (uint32_t)ifindex ||
             !inet_ntop(AF_INET6, &src.sin6_addr, addrstr, sizeof(addrstr))) continue;
-        uint16_t lifetime = ntohs(ra.router_lifetime);
-        const char *router = lifetime ? addrstr : "";
-        bool changed;
         portENTER_CRITICAL(&s_state_mux);
-        if (!s_link_up) {
-            portEXIT_CRITICAL(&s_state_mux);
-            continue;
-        }
-        changed = !s_ipv6_detail.ra_seen || s_ipv6_detail.ra_managed != m_bit ||
-                  s_ipv6_detail.ra_other != o_bit ||
-                  s_ipv6_detail.ra_router_lifetime_s != lifetime ||
-                  strcmp(s_ipv6_detail.ra_router, router) != 0;
-        s_ipv6_detail.ra_seen = true;
-        s_ipv6_detail.ra_managed = m_bit;
-        s_ipv6_detail.ra_other = o_bit;
-        s_ipv6_detail.ra_router_lifetime_s = lifetime;
-        s_ipv6_detail.ra_router_valid = lifetime > 0;
-        s_ipv6_detail.ra_router_scope_id = lifetime ? ifindex : 0;
-        strlcpy(s_ipv6_detail.ra_router, router, sizeof(s_ipv6_detail.ra_router));
-        s_ra_expiry_tick = xTaskGetTickCount() + pdMS_TO_TICKS((uint32_t)lifetime * 1000U);
+        bool changed = s_link_up && update_ra_locked(&ra, addrstr, ifindex);
         portEXIT_CRITICAL(&s_state_mux);
         if (changed) dispatch_event(CONNECT_EVENT_IPV6_CHANGED);
     }

@@ -1,6 +1,12 @@
 eg.Identity.device_name max_size:32
 eg.Identity.board_version max_size:32
 eg.Identity.firmware_version max_size:256
+eg.Identity.ping_ipv4 max_size:16
+eg.Identity.ping_ipv6 max_size:46
+eg.Identity.dns_tcp_host max_size:254
+eg.Identity.ethernet_mac max_size:6 fixed_length:true
+eg.Family.ping_target max_size:46
+eg.Family.dns_tcp_host max_size:254
 eg.Lease.ip max_size:16
 eg.Lease.gateway max_size:16
 eg.Lease.netmask max_size:16
@@ -14,6 +20,7 @@ eg.DhcpOption.value max_size:32
 eg.Neighbor.system_name max_size:63
 eg.Neighbor.system_description max_size:127
 eg.Neighbor.port_description max_size:63
+eg.Neighbor.vlan_name max_size:32
 eg.ExternalIp.address max_size:39
 eg.Route.target max_size:253
 eg.Route.hops max_count:64

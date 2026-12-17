@@ -17,7 +17,6 @@
 #include "ptp_probe.h"
 #include <stdlib.h>
 #include "esp_log.h"
-#include "nvs_flash.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
@@ -199,6 +198,19 @@ static int command_access(uint16_t conn_handle, uint16_t attr_handle,
         int result = update_identity(command, command_len, s_device_name, &s_passkey, s_identity_mutex);
         if (!result) request_reauthentication();
         return result;
+    }
+
+    static const char *const prefixes[] = {
+        [TARGET_PING4] = "set_ping4 ", [TARGET_PING6] = "set_ping6 ", [TARGET_DNS80] = "set_dns80 ",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t len = strlen(prefixes[i]);
+        if (strncmp(command, prefixes[i], len)) continue;
+        esp_err_t err = netdiag_set_target(i, command + len);
+        if (err == ESP_ERR_INVALID_ARG) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        if (err != ESP_OK) return BLE_ATT_ERR_UNLIKELY;
+        xTaskNotify(s_report_task, BIT_SECTION(REPORT_IDENTITY) << FORCE_SHIFT, eSetBits);
+        return 0;
     }
 
     esp_err_t err;
@@ -899,9 +911,7 @@ esp_err_t ble_gatt_start(void)
 {
     esp_log_level_set(TAG, ESP_LOG_INFO);
     esp_log_level_set("NimBLE", ESP_LOG_WARN);
-    esp_err_t err = nvs_flash_init();
-    if (err != ESP_OK) return err;
-    err = nimble_port_init();
+    esp_err_t err = nimble_port_init();
     if (err != ESP_OK) return err;
 
     s_advertising_ready = xSemaphoreCreateBinary();

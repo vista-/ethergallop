@@ -1,13 +1,36 @@
 # Report v3 over BLE
 
-The [proto3 schema](../../../protocol/report.proto) defines field numbers and types. The [handover](../handover.md) defines GATT discovery, framing, mapping, refresh, reassembly and recovery. The [shared fixtures](../fixtures/report-v3.json) cover interoperability. Only the historical sections below describe v2.
+The [proto3 schema](../../protocol/report.proto) defines field numbers and types. The [handover](../refactor/handover.md) defines GATT discovery, framing, mapping, refresh, reassembly and recovery. The [shared fixtures](../refactor/fixtures/report-v3.json) cover interoperability. Only the historical sections below describe v2.
 
 ## Encoding and evolution
 
 - Encode one `eg.Section` per revision with nanopb. Use one payload choice matching the header ID or an explicit clear for withdrawn data. Empty and invalid messages never represent a successful measurement. The test state determines whether scalar measurements apply. A completed zero is meaningful even when proto3 omits its default wire value.
-- Use the bounds in [report.options](../../../protocol/report.options) for firmware storage. Enforce at most 64 hops, 16 options and 32 stored bytes per option. Use bytes for raw observations that can contain NULs or malformed text. Textual IP addresses and the validated device name remain strings. Keep local clock values as integers and preserve presence for measurements where zero is valid.
+- Use the bounds in [report.options](../../protocol/report.options) for firmware storage. Enforce at most 64 hops, 16 options and 32 stored bytes per option. Use bytes for raw observations that can contain NULs or malformed text. Textual IP addresses and the validated device name remain strings. Keep local clock values as integers and preserve presence for measurements where zero is valid.
 - Use length-aware buffers. Compare the full encoded bytes only within the same firmware version. Reject oversized or failed encoding without replacing the cache or advancing its revision. Never allocate one maximum report per section. Network callbacks only publish state.
 - Reserve retired tags and enum numbers. Additive fields must be safe to ignore. Coordinate incompatible semantic or framing changes with a new version and matching client. Preserve the existing command, capture and OTA contracts.
+
+## Ethernet MAC
+
+Report v3 section 2 (Identity) includes `ethernet_mac` (field 7) alongside device name, board version and firmware version. Send the six raw octets in address order, including leading zeroes. Both S3 boards configure the Ethernet interface with `esp_read_mac(..., ESP_MAC_ETH)`. Use that same source for Identity, independent of the tester name, cable state and IP configuration. If the read fails, fail encoding and preserve the previous revision.
+
+The [companion](companion.md#what-the-user-should-see) formats these bytes as lowercase hexadecimal pairs separated by colons. For example, `02 00 0A BC DE FF` displays as `02:00:0a:bc:de:ff`. An empty field indicates older firmware. Reject any other length except six and refresh section 2.
+
+## LLDP VLAN name
+
+Section 6 carries the [advertised VLAN name](lldp.md#receive) in `Neighbor.vlan_name` (field 7, bytes, up to 32). Decode observed text with replacement for malformed UTF-8. Missing names decode as empty bytes on new and legacy reports. A missing name leaves the rest of the neighbor intact. Withdrawal still clears the entire section.
+
+## Diagnostic target fields
+
+Distinguish [saved settings](ble.md#diagnostic-target-settings) from the [targets used by a pass](diagnostics.md#target-selection). The strings below are defined in `protocol/report.proto` and bounded in `protocol/report.options`.
+
+| Section | Fields and tags | When to send |
+| --- | --- | --- |
+| Identity | `ping_ipv4` (4), `ping_ipv6` (5), `dns_tcp_host` (6) | Effective settings including defaults, even before a run. Refresh after a successful write. |
+| Family | `ping_target` (13), `dns_tcp_host` (14) | The pass snapshot from pending through complete. Omit when no run applies. |
+
+Allow 15 bytes for IPv4, 45 for IPv6 or either family, and 253 for the hostname, plus string terminators in firmware. Keep the measurement slots `ping1111` (6), `ping_google` (7) and `tcp_google80` (8) for direct ping, hostname ping and TCP respectively. Keep v3 framing unchanged.
+
+Regenerate nanopb with `protocol/generate.sh`. Update `components/ble_gatt/report_encode.c`, the shared v3 fixtures and decoder tests. Verify maximum-length values, old payloads without these fields and a saved target differing from the last run.
 
 ## Required progressive delivery
 

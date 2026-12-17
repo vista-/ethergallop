@@ -1,6 +1,6 @@
 # Ethernet, DHCPv4, SLAAC and router discovery
 
-Both boards start Ethernet enabled. Driver enabled, carrier, IPv4 lease, link-local IPv6 and usable IPv6 are independent facts. The [v2 report](report.md) exposes carrier but omits administrative state. The [v3 contract](../handover.md) exposes both. Publish a successful enablement change even without a carrier transition. A failed operation leaves the previous state intact. Never infer carrier from a successful start request.
+Both boards start Ethernet enabled. Driver enabled, carrier, IPv4 lease, link-local IPv6 and usable IPv6 are independent facts. The [v2 report](report.md) exposes carrier but omits administrative state. The [v3 contract](../refactor/handover.md) exposes both. Publish a successful enablement change even without a carrier transition. A failed operation leaves the previous state intact. Never infer carrier from a successful start request.
 
 ## Transitions and delivery
 
@@ -23,7 +23,9 @@ Enable autoconfiguration and stateless DHCPv6. Observe valid-address transitions
 
 Observe ICMPv6 router advertisements independently of address assignment. Require a complete IPv6 packet within the 1500-byte receive buffer, direct ICMPv6 next header, hop limit 255, valid payload length, link-local source, matching interface scope, RA type, code zero and valid pseudo-header checksum. Ignore malformed, unrelated or down-link observations.
 
-Record seen, managed and other flags, router lifetime, source and scope. The last accepted RA replaces the router. Zero lifetime or monotonic expiry removes router validity, address and lifetime. Keep seen and flags until reset. Refresh IPv6 DNS from the resolver even on the one-second receive timeout. A socket creation failure ends RA observation without taking down Ethernet.
+Each accepted RA sets `ra_seen` and updates the managed and other flags independently of gateway selection. Keep the latest flags and seen state until reset. Refresh IPv6 DNS from the resolver even on the one-second receive timeout. A socket creation failure ends RA observation without taking down Ethernet.
+
+Track one default router for the connectivity report and gateway ping. A positive router lifetime selects the advertising link-local address and interface, records the advertised lifetime and refreshes the monotonic expiry deadline even when the fields are unchanged. A zero lifetime withdraws only the matching address on the same interface (RFC 4861 §6.3.4). Other withdrawals leave the selected router and its deadline intact. Matching withdrawal or expiry clears validity, address, scope and lifetime.
 
 ## S3 controls
 
@@ -33,6 +35,6 @@ Serialize administrative operations. Reject unavailable or overlapping operation
 
 **Acceptance** — Test delayed cable, boot with carrier, lease renewal, full option list plus 114, repeated flush, driver error and rapid unplug during acquisition. Verify link-local only, ULA classification, global loss without IPv4 loss, malformed RA, lifetime withdrawal, scoped gateway and DNS arriving after RA. Check P4 sleep and wake on hardware.
 
-The v3 [options section](../handover.md) carries raw bytes and original lengths. Preserve order, repeats and byte zero. Keep option 114 classification independent of display truncation.
+The v3 [options section](../refactor/handover.md) carries raw bytes and original lengths. Preserve order, repeats and byte zero. Keep option 114 classification independent of display truncation.
 
 Evidence — `components/connect/connect.c`, `components/connect/include/connect.h`, `sdkconfig.defaults`.

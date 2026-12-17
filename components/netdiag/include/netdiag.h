@@ -61,12 +61,21 @@ typedef enum {
     NETDIAG_FAMILY_NOT_APPLICABLE,
 } netdiag_family_state_t;
 
-enum { PING_GATEWAY, PING_CLOUDFLARE, PING_GOOGLE, PING_COUNT };
+enum { PING_GATEWAY, PING_DIRECT, PING_HOST, PING_COUNT };
+
+typedef struct {
+    char ping_ipv4[16], ping_ipv6[46], dns_tcp_host[254];
+} netdiag_targets_t;
+
+typedef enum { TARGET_PING4, TARGET_PING6, TARGET_DNS80 } netdiag_target_t;
+void netdiag_copy_targets(netdiag_targets_t *out);
+esp_err_t netdiag_set_target(netdiag_target_t target, const char *value);
 
 typedef struct {
     uint32_t address_id, run_id;
     int64_t started_ms;
     netdiag_family_state_t state;
+    netdiag_targets_t targets;
     netdiag_ping_result_t ping[PING_COUNT];
     netdiag_status_t portal_status;
     netdiag_captive_status_t captive_portal;

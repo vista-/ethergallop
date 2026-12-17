@@ -6,12 +6,25 @@
 #include "connect.h"
 #include "netdiag.h"
 #include "lldp.h"
+#include "lldp_proto.h"
+#include "lldp_tlv.h"
+#include <arpa/inet.h>
 #include "ptp_probe.h"
 #include "route_probe.h"
 #include "report.h"
+#include "esp_mac.h"
 #include <sys/socket.h>
 
 static unsigned pass;
+static int mac_error;
+
+int esp_read_mac(uint8_t *mac, int type)
+{
+    assert(type == ESP_MAC_ETH);
+    if (mac_error) return mac_error;
+    memcpy(mac, (uint8_t[]){0x02, 0x00, 0x0a, 0xbc, 0xde, 0xff}, 6);
+    return ESP_OK;
+}
 #define connected (pass != 0)
 
 connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_detail_t *ipv6)
@@ -40,6 +53,15 @@ connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_de
                                .ipv6_id = pass == 2 ? 12 : 0};
 }
 
+void netdiag_copy_targets(netdiag_targets_t *out)
+{
+    *out = (netdiag_targets_t){"192.0.2.1", "2001:db8::1", "new.example"};
+    if (pass == 2) {
+        memset(out->dns_tcp_host, 'a', 253);
+        out->dns_tcp_host[63] = out->dns_tcp_host[127] = out->dns_tcp_host[191] = '.';
+    }
+}
+
 void netdiag_copy_family(bool ipv6, netdiag_family_t *out)
 {
     *out = (netdiag_family_t){.state = NETDIAG_FAMILY_NOT_APPLICABLE};
@@ -47,6 +69,7 @@ void netdiag_copy_family(bool ipv6, netdiag_family_t *out)
         *out = (netdiag_family_t){
             .address_id = ipv6 ? 12 : 11,
             .run_id = 3,
+            .targets = {"192.0.2.1", "2001:db8::1", "new.example"},
             .started_ms = ipv6 ? 0 : 2600,
             .state = NETDIAG_FAMILY_COMPLETE,
             .ping = {{.status = TEST_NO_GATEWAY},
@@ -66,6 +89,7 @@ void netdiag_copy_family(bool ipv6, netdiag_family_t *out)
         .address_id = 11,
         .started_ms = 970,
         .run_id = 2,
+        .targets = {"192.0.2.2", "2001:db8::2", "old.example"},
         .state = NETDIAG_FAMILY_PENDING,
         .portal_status = TEST_DONE,
         .captive_portal = NETDIAG_CAPTIVE_NOT_DETECTED,
@@ -78,14 +102,42 @@ void netdiag_copy_family(bool ipv6, netdiag_family_t *out)
     };
 }
 
-void lldp_copy_neighbor(lldp_neighbor_t *out)
+static lldp_neighbor_t neighbor;
+static void lldp_publish_neighbor(const lldp_neighbor_t *value) { neighbor = *value; }
+static void lldp_clear_neighbor(void) { neighbor = (lldp_neighbor_t){0}; }
+#define ESP_LOGI(...)
+#include "lldp_checks.h"
+
+void lldp_copy_neighbor(lldp_neighbor_t *out) { *out = neighbor; }
+
+static void prepare_neighbor(void)
 {
-    *out = (lldp_neighbor_t){.valid = connected,
-                             .link_id = 1,
-                             .system_name = "lab\xff",
-                             .ttl_s = 120,
-                             .pvid_present = true,
-                             .pvid = 2};
+    if (!connected) return;
+    uint8_t frame[128];
+    size_t off = 0;
+    lldp_append(frame, &off, LLDP_TLV_CHASSIS_ID, (uint8_t[]){7, 'a'}, 2);
+    lldp_append(frame, &off, LLDP_TLV_PORT_ID, (uint8_t[]){7, 'b'}, 2);
+    lldp_append(frame, &off, LLDP_TLV_TTL, (uint8_t[]){0, 120}, 2);
+    lldp_append(frame, &off, LLDP_TLV_SYSTEM_NAME, (uint8_t *)"lab\xff", 4);
+    size_t mandatory = off;
+    uint8_t name[40] = {0, 0x80, 0xc2, 3, 0, 1, 32, 'A', 0, 0xff};
+    if (pass == 1) {
+        lldp_append(frame, &off, 127, name, 39);
+        process_lldpdu(frame, off);
+        assert(!neighbor.pvid_present && neighbor.vlan_name_len == 32);
+        assert(!memcmp(neighbor.vlan_name, name + 7, 32));
+        lldp_append(frame, &off, 127, (uint8_t[]){0, 0x80, 0xc2, 3, 0, 2, 3, 'L', 'a', 'b'}, 10);
+    } else {
+        lldp_append(frame, &off, 127, name, 38); // shorter than declared
+        name[6] = 33;
+        lldp_append(frame, &off, 127, name, 40);
+        process_lldpdu(frame, off);
+        assert(neighbor.valid && !neighbor.vlan_name_len);
+        off = mandatory;
+    }
+    lldp_append(frame, &off, 127, (uint8_t[]){0, 0x80, 0xc2, 1, 0, 2}, 6);
+    lldp_append(frame, &off, LLDP_TLV_END, NULL, 0);
+    process_lldpdu(frame, off);
 }
 esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
 {
@@ -144,6 +196,9 @@ int main(void)
     const uint8_t *bytes;
     assert(!report_encode(REPORT_ALL, "", &bytes));
     assert(!report_encode(REPORT_IDENTITY, "12345678901234567890123456789012", &bytes));
+    mac_error = -1;
+    assert(!report_encode(REPORT_IDENTITY, "Lab", &bytes));
+    mac_error = 0;
     s_report = (route_probe_report_t){.valid = true, .run_id = 1, .error_code = -1};
     s_origin_last_link_id = 1;
     assert(!request_stop_requested());
@@ -153,6 +208,7 @@ int main(void)
     assert(request_stop_requested());
     assert(report_encode(REPORT_ROUTE, "", &bytes) == 2 && bytes[0] == 0x48);
     for (pass = 0; pass <= 2; pass++) {
+        prepare_neighbor();
         prepare_route();
         for (int section = REPORT_CONNECTION; section < REPORT_COUNT; section++) {
             size_t n = report_encode(section, "Lab 🔌", &bytes);

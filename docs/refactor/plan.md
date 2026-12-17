@@ -2,7 +2,7 @@
 
 This is a handoff for separate, reviewable agent tasks. Baseline is Git `b1d6014`, including the three supported board profiles. The inventory below is based on source inspection. No hardware results are implied. Use [the implementation checks](verification.md) to distinguish host and build results from outstanding release checks.
 
-**BLE and companion-app responsiveness are release criteria.** On S3, people should see the connection and each useful measurement while slower tests continue. The owner observes IPv4 reports around 4 s and IPv6 around 8 s from the start of tester uptime. Measure both from the same origin. Use the [companion UX spec](specs/companion.md) for before-and-after comparisons and acceptance. Use matched measurements to judge improvement.
+**BLE and companion-app responsiveness are release criteria.** On S3, people should see the connection and each useful measurement while slower tests continue. The owner observes IPv4 reports around 4 s and IPv6 around 8 s from the start of tester uptime. Measure both from the same origin. Use the [companion UX spec](../specs/companion.md) for before-and-after comparisons and acceptance. Use matched measurements to judge improvement.
 
 ## Contract and scope
 
@@ -14,22 +14,22 @@ The owner confirmed there are no external consumers of the C APIs. Remove proven
 
 | Feature and acceptance cases | Current implementation | Tasks |
 | --- | --- | --- |
-| [Companion UX and timing](specs/companion.md) | S3 report producers, BLE transport and external phone app | 0, 2A, 5, 7, 8, 10 |
-| [Boards, build and startup](specs/boards.md) | `main`, `board_profile`, root CMake and defaults | 0, 3, 10 |
-| [Console and registry](specs/console.md) | `diag_cmd`, `diag_console` | 3, 10 |
-| [Carrier, DHCP, IPv6 and link controls](specs/connectivity.md) | `connect` | 1, 2A, 4 |
-| [Automatic diagnostics, ping, TCP and external IP](specs/diagnostics.md) | `netdiag` | 2, 2A, 5 |
-| [Portal detection](specs/portal.md) | `connect` and `netdiag/captive_portal.c` | 1, 2A, 5 |
-| [STUN measurements](specs/stun.md) | `netdiag/stun.c` | 5 |
-| [Path MTU](specs/pmtud.md) | `netdiag/pmtud.c` | 5 |
-| [Interactive route probes](specs/routes.md) | `netdiag/route_probe.c` | 2A, 5, 7 |
-| [LLDP](specs/lldp.md) | `lldp` and `net_headers` | 6 |
-| [PTP](specs/ptp.md) | `ptp_probe` | 6 |
-| [BLE, identity and commands](specs/ble.md) | `ble_gatt` | 2A, 7 |
-| [Baseline Report v2 and progressive delivery](specs/report.md) | `ble_gatt` | 2A, 7 |
-| [Packet capture](specs/capture.md) | `capture` and `ble_gatt` | 8 |
-| [Firmware update and rollback](specs/ota.md) | `ble_ota` and `main` | 9 |
-| [Compressed update](specs/compression.md) | `ble_ota` | 9 |
+| [Companion UX and timing](../specs/companion.md) | S3 report producers, BLE transport and external phone app | 0, 2A, 5, 7, 8, 10 |
+| [Boards, build and startup](../specs/boards.md) | `main`, `board_profile`, root CMake and defaults | 0, 3, 10 |
+| [Console and registry](../specs/console.md) | `diag_cmd`, `diag_console` | 3, 10 |
+| [Carrier, DHCP, IPv6 and link controls](../specs/connectivity.md) | `connect` | 1, 2A, 4 |
+| [Automatic diagnostics, ping, TCP and external IP](../specs/diagnostics.md) | `netdiag` | 2, 2A, 5 |
+| [Portal detection](../specs/portal.md) | `connect` and `netdiag/captive_portal.c` | 1, 2A, 5 |
+| [STUN measurements](../specs/stun.md) | `netdiag/stun.c` | 5 |
+| [Path MTU](../specs/pmtud.md) | `netdiag/pmtud.c` | 5 |
+| [Interactive route probes](../specs/routes.md) | `netdiag/route_probe.c` | 2A, 5, 7 |
+| [LLDP](../specs/lldp.md) | `lldp` and `net_headers` | 6 |
+| [PTP](../specs/ptp.md) | `ptp_probe` | 6 |
+| [BLE, identity and commands](../specs/ble.md) | `ble_gatt` | 2A, 7 |
+| [Baseline Report v2 and progressive delivery](../specs/report.md) | `ble_gatt` | 2A, 7 |
+| [Packet capture](../specs/capture.md) | `capture` and `ble_gatt` | 8 |
+| [Firmware update and rollback](../specs/ota.md) | `ble_ota` and `main` | 9 |
+| [Compressed update](../specs/compression.md) | `ble_ota` | 9 |
 
 ## Working agreement for each agent
 
@@ -58,7 +58,7 @@ git diff --check
 
 Record actual tool version, generated targets, partition offsets, bootloader rollback, console settings, component lists, dependency lock diffs, image bytes, free OTA space and static DRAM from build output and `idf.py --preset PRESET size`. The last build checks the alias and switching back. Where hardware is available record boot and link logs, console list, a paired v2 snapshot, capture counters and OTA status. Inspect the matching physical revision before flash. Preserve populated devices and their NVS. Use recoverable test units for fault injection.
 
-Capture the [phone timing baseline](specs/companion.md) before task 1. Include boot with cable, hot plug and manual rerun. Trace measurement readiness, report revision, first descriptor, completed download and first rendered result per family. Include chunk restarts and failures. Recheck after the two fixes to separate their impact from task 2A. The companion source is outside this repository. A BLE test client can verify delivery and decode. Mark actual rendering unverified until tested with the app.
+Capture the [phone timing baseline](../specs/companion.md) before task 1. Include boot with cable, hot plug and manual rerun. Trace measurement readiness, report revision, first descriptor, completed download and first rendered result per family. Include chunk restarts and failures. Recheck after the two fixes to separate their impact from task 2A. The companion source is outside this repository. A BLE test client can verify delivery and decode. Mark actual rendering unverified until tested with the app.
 
 Start with deterministic inputs from the two fix specs. Use ESP-IDF Unity component tests with a small test app where lwIP, FreeRTOS or NVS matters. For isolated codecs, a host assertion test using production functions and fixed vectors suffices. Choose one suitable runner per case and document an exact rerun command alongside the tests. Keep test sources out of production builds. Use a controlled LAN and synthetic DNS, DHCP, HTTP, ICMP and PTP responses for expected outcomes. Public internet availability is unsuitable as a pass criterion.
 
@@ -80,7 +80,7 @@ Exercise DNS failure, allocation, create and start failures, no replies, callbac
 
 ## 2A. Deliver useful results while tests run
 
-Treat this as a user-visible change. Keep it separate from structural cleanup. Start with a failing [companion acceptance case](specs/companion.md) that holds a slow test open after a faster one completes. Record what the client can actually decode. Keep each step buildable.
+Treat this as a user-visible change. Keep it separate from structural cleanup. Start with a failing [companion acceptance case](../specs/companion.md) that holds a slow test open after a faster one completes. Record what the client can actually decode. Keep each step buildable.
 
 1. **Agree on the contract.** Reproduce the v2 stale-revision failure under continuous PTP and MTR traffic. Review the [Report v3 contract](handover.md) with the app team. Freeze discovery, security, framing, section schemas, context IDs, progress states, recovery and invalidation using common byte fixtures. Record the agreed version in the affected specs. Plan a matched release and rollback. No dual publishing or fallback decoder.
 2. **Generate and test the wire contract.** Pin the nanopb encoder and generator to 0.4.9.3. Check in bindings so firmware builds stay offline after IDF dependency resolution. Use a single bounded scratch area in the report worker and compare serialized bytes by length and content. Keep explicit presence for optional zeroes. Test maximum arrays, embedded NULs, failed encoding, an independent protobuf decoder and every section. Retain the BLE header, independent revisions, refresh writes and authentication checks.
@@ -89,7 +89,7 @@ Treat this as a user-visible change. Keep it separate from structural cleanup. S
 3. **Publish measurements independently.** Publish the current link and address IDs with connectivity changes, including driver enablement changes without carrier. Give each family pass its own start time and run ID. Distinguish waiting, running, completed, failed and skipped tests at the source. In `netdiag` use the task 2 completion path and the existing report callback. Merge a finalized result into the latest family snapshot under the publication lock, check generation and pass ownership, then signal outside the lock. Never read BLE state or encode protobuf in network callbacks. A synchronous HTTP call must not hold up an already completed ping. Cover early portal exit, pending results and terminal publication with deterministic fixtures.
 4. **Remove cross-family delays.** The current single worker can leave IPv6 waiting behind the entire IPv4 pass. Use the simplest bounded scheduling change that passes both delayed-family tests. Keep one in-flight pass per family, preserve trigger coalescing, check shared resolver and socket budgets and ensure independent completions cannot erase one another. Measure additional stack and heap on both S3 builds. No extra tasks on P4 solely for BLE.
 5. **Show route progress.** Reuse `publish_report` for completed traceroute prefixes. Preserve `complete_report` as the owner of the inactive transition. Compare the final hop list with baseline. Keep MTR rounds intact.
-6. **Verify the phone experience.** Replay the shared fixtures against the companion decoder. Then test the matched pair against the [display rules](specs/companion.md). Verify finished tests render while the family remains pending. Exercise reconnect and invalidation mid-transfer. Record missing app or device evidence explicitly.
+6. **Verify the phone experience.** Replay the shared fixtures against the companion decoder. Then test the matched pair against the [display rules](../specs/companion.md). Verify finished tests render while the family remains pending. Exercise reconnect and invalidation mid-transfer. Record missing app or device evidence explicitly.
 
 **Exit** — On matched delayed fixtures both families show useful measurements earlier than baseline and before the respective slow test finishes. Verify link and address visibility, progressive traceroute, final values, terminal delivery, loss and reconnect during chunking. Record median and worst first-result and final times, restart counts and resource cost. Rerun these checks after changes to producers, transport or scheduling.
 
@@ -157,7 +157,7 @@ Keep pending verification in the startup path. Review the split between returned
 
 - Keep `app_main` a readable sequence of startup dependencies. Preserve target-specific LLDP ordering, capture installation before traffic and OTA deadline. Avoid merging board-specific wiring for the sake of reducing files.
 - Repeat task 0 from a fresh checkout. Compare baseline and final sizes, stack high-water marks, heap and largest block, boot timing, probe timing, BLE report latency and capture loss on equivalent traffic. Require explanations for regressions. Confirm both S3 images fit one OTA slot and boot with rollback enabled.
-- Exercise the [coordinated cutover and rollback](handover.md) including cached discovery, mismatched versions and retained bonds. Attach the [companion acceptance results](specs/companion.md) for both S3 profiles. Show baseline and candidate times to first useful IPv4 and IPv6 results separately from final times. A successful firmware build or notification submission alone cannot close this gate.
+- Exercise the [coordinated cutover and rollback](handover.md) including cached discovery, mismatched versions and retained bonds. Attach the [companion acceptance results](../specs/companion.md) for both S3 profiles. Show baseline and candidate times to first useful IPv4 and IPv6 results separately from final times. A successful firmware build or notification submission alone cannot close this gate.
 - Run each spec's acceptance cases on the applicable boards. Include combined loads, repeated link cycling and recovery after partial initialization. Record board, commit, test input, expected and actual output and any unverified hardware cases. Keep repeatable tests and concise build and recovery instructions in the repository.
 - Link the maintained specs from the README and reconcile overlapping historical guidance with the owner before retiring it. Limit behavior changes to tasks 1, 2 and 2A.
 

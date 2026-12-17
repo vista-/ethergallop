@@ -19,18 +19,24 @@ with tempfile.TemporaryDirectory() as tmp:
     (path/'freertos/FreeRTOS.h').touch()
     (path/'esp_err.h').write_text('typedef int esp_err_t;\n#define ESP_OK 0\n')
     (path/'esp_eth.h').write_text('typedef void *esp_eth_handle_t;\n')
+    (path/'esp_mac.h').write_text(
+        '#define ESP_MAC_ETH 2\nint esp_read_mac(uint8_t *mac, int type);\n')
     (path/'sdkconfig.h').write_text('#define CONFIG_ETHERGALLOP_S3_BOARD_V067_YB 1\n')
     (path/'ethergallop_version.h').write_text('#define ETHERGALLOP_FIRMWARE_VERSION "v1.0.0"\n')
+    lldp = Path('components/lldp/lldp.c').read_text()
+    (path/'lldp_checks.h').write_text(
+        lldp[lldp.index('static const lldp_org_specific_hdr_t *ieee8021_tlv'):lldp.index('static void lldp_rx_task')])
     route = Path('components/netdiag/route_probe.c').read_text()
     (path/'route_checks.h').write_text(
         route[route.index('static uint32_t s_origin_last_link_id'):route.index('static void publish_report')] +
         route[route.index('static void complete_report'):route.index('static bool resolve_target')] +
         route[route.index('bool route_probe_copy_report'):route.index('esp_err_t route_probe_register_report_cb')])
     includes = ['-Icomponents/'+x+'/include' for x in
-                ('netdiag', 'connect', 'lldp', 'ptp_probe', 'board_profile')]
+                ('netdiag', 'connect', 'lldp', 'net_headers', 'ptp_probe', 'board_profile')]
     cc = ['cc', '-std=c11', '-Wall', '-Werror', '-I'+tmp, '-I'+str(ble)]
     subprocess.run(cc + includes + ['-I'+str(ble/'generated'), '-I'+str(ble/'nanopb'),
-                    'tests/report_source.c', ble/'report_encode.c', ble/'generated/report.pb.c',
+                    '-Icomponents/lldp', 'components/lldp/lldp_tlv.c', 'tests/report_source.c',
+                    ble/'report_encode.c', ble/'generated/report.pb.c',
                     ble/'nanopb/pb_common.c', ble/'nanopb/pb_encode.c', '-o', path/'encode'], check=True)
     data = [bytes.fromhex(line) for line in subprocess.check_output([path/'encode'], text=True).splitlines()]
     subprocess.run(['protoc', '-Iprotocol', '--python_out='+tmp, 'protocol/report.proto'], check=True)
@@ -48,15 +54,25 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sections[0].connection.enabled and not sections[0].connection.link_up
     assert not sections[0].connection.ipv6.HasField('prefix_length')
     assert sections[1].identity.device_name == 'Lab 🔌'
+    for section in sections[1::8]:
+        assert section.identity.ethernet_mac == bytes.fromhex('02000abcdeff')
+    saved = sections[9].identity
+    assert (saved.ping_ipv4, saved.ping_ipv6, saved.dns_tcp_host) == ('192.0.2.1', '2001:db8::1', 'new.example')
+    assert len(sections[17].identity.dns_tcp_host) == 253
+    assert not sections[2].ipv4.ping_target and not sections[2].ipv4.dns_tcp_host
     assert sections[2].ipv4.state == pb.Family.NOT_APPLICABLE
     assert not sections[2].ipv4.HasField('started_ms') and not sections[2].ipv4.HasField('ping_gateway')
     v4 = sections[10].ipv4
+    assert (v4.ping_target, v4.dns_tcp_host) == ('192.0.2.2', 'old.example')
+    assert sections[19].ipv6.ping_target == '2001:db8::1'
     assert v4.started_ms == 970 and v4.run_id == 2 and v4.state == pb.Family.PENDING
     assert v4.ping_gateway.state == pb.DONE and v4.ping_gateway.received == 0 and v4.ping_gateway.loss_pct == 100
     assert v4.ping1111.state == pb.RUNNING and v4.tcp_google80.state == pb.WAITING
     assert v4.ping_google.state == pb.FAILED and v4.ping_google.reason == pb.DNS
     assert sections[12].options.address_id == 11 and not sections[12].options.raw_options
     assert sections[13].lldp.system_name == b'lab\xff'
+    assert sections[13].lldp.vlan_name == b'Lab' and sections[13].lldp.pvid == 2
+    assert sections[21].lldp.vlan_name == b'' and sections[21].lldp.pvid == 2
     assert sections[14].route.link_id == sections[13].lldp.link_id == 1
     clock = sections[15].ptp
     assert clock.HasField('offset_ns') and clock.offset_ns == 0 and not clock.HasField('rate_ppb')

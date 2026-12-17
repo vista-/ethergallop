@@ -4,6 +4,8 @@ On both S3 boards, users must see useful results while the tester is still worki
 
 ## What the user should see
 
+In expanded tester details, show **Ethernet MAC** directly below Firmware. Format the [six Identity bytes](report.md#ethernet-mac) in lowercase with colons and leading zeroes. Keep the row visible without Ethernet carrier. Omit it when older firmware supplies no MAC.
+
 | Moment | Required visible behavior |
 | --- | --- |
 | Secure connection or reconnect | Show Ethernet state and identity as soon as each arrives. Distinguish a disabled interface from missing carrier. A pass already in progress includes results collected so far. No manual rerun. |
@@ -14,9 +16,15 @@ On both S3 boards, users must see useful results while the tester is still worki
 | Address or carrier loss | Withdraw affected live values promptly. Unaffected results remain usable. A later callback from the previous network must never restore old values. |
 | BLE loss | Mark the display disconnected. Discard in-flight chunks. On reconnect establish security and refresh the current report before treating cached results as live. |
 
+## Target settings
+
+Show **IPv4 ping**, **IPv6 ping** and **DNS/TCP :80 test target** using [Identity values](report.md#diagnostic-target-fields). Offer editing only when firmware reports the settings. Send each changed value with its [BLE command](ble.md#diagnostic-target-settings) and check the response independently. Refresh Identity after reconnect. Explain that changes apply on the next pass. Use the existing `netdiag` action for an immediate rerun.
+
+Label results with each family's reported IP and hostname, including port 80 for TCP. Editing a setting must never relabel an earlier run. For older firmware without target fields, use the historical defaults. Update the app before enabling custom targets on testers used with clients that hardcode Cloudflare or Google labels.
+
 ## How to interpret a partial result
 
-Use [Report v2](report.md) for the baseline. The [v3 cutover](../handover.md) replaces each section independently. Match results to the current link, address and run. Clear affected rows on invalidation or a new run. A partial result means a measurement is ready while other work continues. Decode the complete [protobuf Section](../../../protocol/report.proto) before rendering. Do not require a previous revision. Respect optional presence, validate the payload choice and clear only the withdrawn section.
+Use [Report v2](report.md) for the baseline. The [v3 cutover](../refactor/handover.md) replaces each section independently. Match results to the current link, address and run. Clear affected rows on invalidation or a new run. A partial result means a measurement is ready while other work continues. Decode the complete [protobuf Section](../../protocol/report.proto) before rendering. Do not require a previous revision. Respect optional presence, validate the payload choice and clear only the withdrawn section.
 
 - Render [connection](connectivity.md), [LLDP](lldp.md), [PTP](ptp.md), [diagnostics](diagnostics.md) and [routes](routes.md) independently. Update changed values in place. Do not clear the whole view on a new revision.
 - In v2, within a `pending` family, show finalized tests with `ran=true`. Treat `ran=false` as unavailable so far. When the family becomes `complete`, a false flag means no result was produced. A `notApplicable` family has no current usable address. Never present default zeros as measurements.

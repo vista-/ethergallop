@@ -3,6 +3,7 @@
 #include "lwip/sockets.h"
 #include "board_profile.h"
 #include "ethergallop_version.h"
+#include "esp_mac.h"
 #include "connect.h"
 #include "lldp.h"
 #include "netdiag.h"
@@ -136,10 +137,18 @@ static bool family(eg_Family *out, bool ipv6)
     out->run_id = src.run_id;
     out->has_started_ms = src.run_id != 0;
     out->started_ms = src.started_ms;
+    if (src.run_id) {
+        if (ipv6) {
+            COPY_ARRAY(out->ping_target, src.targets.ping_ipv6);
+        } else {
+            strcpy(out->ping_target, src.targets.ping_ipv4);
+        }
+        COPY_ARRAY(out->dns_tcp_host, src.targets.dns_tcp_host);
+    }
     out->has_ping_gateway = out->has_ping1111 = out->has_ping_google = true;
     eg_Probes *pings[] = {[PING_GATEWAY] = &out->ping_gateway,
-                          [PING_CLOUDFLARE] = &out->ping1111,
-                          [PING_GOOGLE] = &out->ping_google};
+                          [PING_DIRECT] = &out->ping1111,
+                          [PING_HOST] = &out->ping_google};
     _Static_assert(COUNT(pings) == PING_COUNT, "Check ping slots");
     for (unsigned i = 0; i < PING_COUNT; ++i) {
         const netdiag_ping_result_t *p = &src.ping[i];
@@ -331,6 +340,13 @@ static bool populate(eg_Section *msg, report_section_t id, const char *name)
         strcpy(out->device_name, name);
         strcpy(out->board_version, ETHERGALLOP_BOARD_VERSION);
         strcpy(out->firmware_version, ETHERGALLOP_FIRMWARE_VERSION);
+        _Static_assert(sizeof(out->ethernet_mac) == 6, "Ethernet MAC must be six bytes");
+        if (esp_read_mac(out->ethernet_mac, ESP_MAC_ETH) != ESP_OK) return false;
+        netdiag_targets_t targets;
+        netdiag_copy_targets(&targets);
+        COPY_ARRAY(out->ping_ipv4, targets.ping_ipv4);
+        COPY_ARRAY(out->ping_ipv6, targets.ping_ipv6);
+        COPY_ARRAY(out->dns_tcp_host, targets.dns_tcp_host);
         return true;
     }
     case REPORT_IPV4:
@@ -349,6 +365,9 @@ static bool populate(eg_Section *msg, report_section_t id, const char *name)
         out->ttl_s = neighbor.ttl_s;
         out->has_pvid = neighbor.pvid_present;
         out->pvid = neighbor.pvid;
+        if (neighbor.vlan_name_len > sizeof(out->vlan_name.bytes)) return false;
+        out->vlan_name.size = neighbor.vlan_name_len;
+        COPY_ARRAY(out->vlan_name.bytes, neighbor.vlan_name);
         return TEXT_BYTES(out->system_name, neighbor.system_name) &&
                TEXT_BYTES(out->system_description, neighbor.system_description) &&
                TEXT_BYTES(out->port_description, neighbor.port_description);

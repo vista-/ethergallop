@@ -18,7 +18,7 @@ enum { PROBES = 3 };
 
 struct ping_session {
     ping_key_t key;
-    char label[48];
+    char label[254];
     double rtt_samples[PROBES];
     int sample_count;
     netdiag_ping_result_t result;
@@ -103,6 +103,8 @@ static ping_session_t *ping_target(const char *label, ip_addr_t target, ping_key
     ESP_LOGI(TAG, "Pinging %s...", label);
     esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
     cfg.target_addr = target;
+    // ESP-IDF 6.1 drops the IPv6 zone when building the ping socket address.
+    if (IP_IS_V6(&target)) cfg.interface = ip6_addr_zone(ip_2_ip6(&target));
     cfg.count = PROBES;
     cfg.interval_ms = 10;
 

@@ -1,6 +1,6 @@
 # Automatic dual-stack diagnostics
 
-Both boards retain the latest results independently for each family. Print results locally. On S3, the baseline also exposes them via [Report v2](report.md). `complete` means the pass ended, including partial failure or portal detection. The baseline `ran` flag does not reliably distinguish missing results from setup failures and never guarantees a reply. The [Report v3 contract](../handover.md) records each test's progress and outcome explicitly.
+Both boards retain the latest results independently for each family. Print results locally. On S3, the baseline also exposes them via [Report v2](report.md). `complete` means the pass ended, including partial failure or portal detection. The baseline `ran` flag does not reliably distinguish missing results from setup failures and never guarantees a reply. The [Report v3 contract](../refactor/handover.md) records each test's progress and outcome explicitly.
 
 ## Scheduling
 
@@ -12,11 +12,24 @@ IPv4 requires carrier, an acquired address and a nonzero address on `ETH_DEF`. I
 | --- | --- | --- |
 | Gateway | Ping nonzero default gateway | Ping valid RA source with interface scope |
 | [Portal](portal.md) | End IPv4 early on `detected` | No test and no IPv4 veto |
-| Public pings | `1.1.1.1` then `google.com` | `2606:4700:4700::1111` then `google.com` |
-| TCP | `google.com` port 80 | Same via IPv6 |
+| Pings with [default targets](#target-selection) | `1.1.1.1` then `google.com` | `2606:4700:4700::1111` then `google.com` |
+| TCP with default target | `google.com` port 80 | Same via IPv6 |
 | UDP | [STUN loss](stun.md) | Skip |
-| Public address | HTTP GET `http://4.ident.me/` | HTTP GET `http://6.ident.me/` |
+| Public address | HTTP GET `http://api4.ipify.org/` | HTTP GET `http://api6.ipify.org/` |
 | [Path MTU](pmtud.md) | IPv4 DF | IPv6 without local fragmentation |
+
+## Target selection
+
+1. Keep the three [defaults](ble.md#diagnostic-target-settings) in `netdiag`. On S3, `netdiag_start()` initializes NVS during [startup](boards.md#startup-contract). Load and validate each setting before either worker can run, even with a cable attached at boot. Missing or malformed values use their individual defaults. Propagate storage errors without erasing NVS. P4 keeps the defaults without a BLE dependency.
+2. Route the three writes through the existing BLE command handler. Synchronize updates with readers. At each automatic or requested family start, copy that family's IP and the shared hostname together into the pass. A write during a pass applies to the next pass of that family. Keep completed results tied to their original targets.
+3. In `components/netdiag/netdiag.c`, pass the IP to the direct ping. Pass the same hostname to the second ping and `tcp_connect_test` on port 80. Resolve in the selected family for each test. Preserve DNS failures without retrying against defaults. Keep the existing order, portal handling and gateway scope. [PMTUD](pmtud.md), STUN, portal detection, public address lookup and manual route probes keep their own targets.
+4. Use the pass values in local logs and [Report v3](report.md#diagnostic-target-fields). Update the [companion](companion.md#target-settings) and shared fixtures together so custom results have accurate labels.
+
+### Acceptance for target settings
+
+- Test each command independently, including wrong-family addresses, malformed hosts, 63/64-byte labels, 253/254-byte names, unauthorized writes and failed storage. Check unchanged settings after rejection, reconnect and reboot. Restore each default by writing it back.
+- Verify fresh and upgraded S3 boards use the defaults. With custom settings and a cable connected at boot, capture the first pass and a manual rerun. Check both direct IPs, hostname pings and port 80 connections against a controlled dual-stack DNS record. Verify PMTUD still uses its fixed addresses.
+- Change the hostname between ping and TCP. Check both tests and all report revisions retain the old hostname until the next pass. Test one missing DNS family and confirm the direct ping still runs. Build both S3 presets and P4.
 
 ## Required in-pass publication
 
@@ -27,6 +40,12 @@ The baseline publishes pending and terminal family snapshots. During the refacto
 - Keep the family `pending` and expose only finalized per-test results. Publish test progress separately from finalized measurements. Preserve distinctions between failed setup, skipped tests and measured loss. Never copy a callback's partially written counters. An inconclusive portal remains `unknown`. Keep earlier results from the same pass in later snapshots.
 - Merge only the publishing family's current-generation changes into the latest snapshot. Never overwrite newer sibling progress with the copy taken at pass start. Ignore completions from a superseded pass or address. Invalidate lost addresses immediately. In v2, `uptimeS` records the latest family start. In the v3 contract, keep each family's start time and run ID stable throughout that pass.
 - Publish `complete` only after collecting every started result or resolving cancellation safely. A captive portal still skips later IPv4 tests. Publish the portal verdict even if gateway ping has yet to finish. A completed family can contain skipped or failed tests. The last partial and final result may be one revision if they become ready together.
+
+## IPv6 gateway ping
+
+At link acquisition and on each manual `netdiag` run, use the [current router and interface](connectivity.md#ipv6) from the IPv6 pass snapshot. Skip the gateway probe with `NO_GATEWAY` when no router is valid. For a link-local router, set the target zone and bind the ping session to that interface with `esp_ping_config_t.interface`. ESP-IDF 6.1 drops the zone when constructing the socket address. Leave IPv4 and global IPv6 pings on their default routes.
+
+Verify that after router A advertises a positive lifetime and B advertises zero, the connectivity report still shows A and a manual run starts the ping on A’s interface. After A withdraws or expires, verify that the report clears the router and a manual run skips the gateway ping.
 
 ## Measurement
 
@@ -39,4 +58,4 @@ The baseline publishes pending and terminal family snapshots. During the refacto
 
 Report v3 uses typed test messages. State controls interpretation of scalar defaults. An unavailable test has no measurements. A valid zero count in a completed test is meaningful. Use presence for start time and portal verdict.
 
-Evidence — `components/netdiag/{netdiag,ping,tcp,ext_ip}.c`.
+Evidence — `components/netdiag/{netdiag,targets,ping,tcp,ext_ip}.c` and `tests/test_targets.py`.

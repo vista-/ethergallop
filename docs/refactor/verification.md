@@ -46,6 +46,6 @@ The initial partial IPv4 fixture encoded to **54 bytes** including its protobuf 
 
 ## Release evidence still required
 
-Run [phone timing and recovery](specs/companion.md) with the old matched pair and the new pair on both S3 boards. Include subscription before authentication, reconnect, failed sends, forced refresh, DHCP delay, simultaneous PTP, route and capture load, stale addresses and cancellation. Record first visible and final times per family, free heap, largest block, worker stack high-water marks and capture losses. Require earlier measured results on slow fixtures before releasing.
+Run [phone timing and recovery](../specs/companion.md) with the old matched pair and the new pair on both S3 boards. Include subscription before authentication, reconnect, failed sends, forced refresh, DHCP delay, simultaneous PTP, route and capture load, stale addresses and cancellation. Record first visible and final times per family, free heap, largest block, worker stack high-water marks and capture losses. Require earlier measured results on slow fixtures before releasing.
 
-Verify [OTA](specs/ota.md) and [compressed OTA](specs/compression.md) with serial recovery available. Exercise the [paired upgrade and rollback](handover.md) and retained NVS. On P4 verify wired diagnostics, PTP, console and sleep transitions. Build success alone leaves these cases open.
+Verify [OTA](../specs/ota.md) and [compressed OTA](../specs/compression.md) with serial recovery available. Exercise the [paired upgrade and rollback](handover.md) and retained NVS. On P4 verify wired diagnostics, PTP, console and sleep transitions. Build success alone leaves these cases open.
