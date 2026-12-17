@@ -1,6 +1,6 @@
 # Refactor checks
 
-Run from the repository root with ESP-IDF 6.1 activated. The generated nanopb C bindings and encoder are included. Building a board does not require the generator.
+Run from the repository root with ESP-IDF 6.1.1 activated. The generated nanopb C bindings and encoder are included. Building a board does not require the generator.
 
 ```sh
 idf.py --preset default build

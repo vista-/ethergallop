@@ -21,3 +21,17 @@ idf_component_register(
 idf_component_get_property(lwip lwip COMPONENT_LIB)
 target_compile_options(${lwip} PRIVATE "-I${PROJECT_DIR}/main")
 target_compile_definitions(${lwip} PRIVATE "-DESP_IDF_LWIP_HOOK_FILENAME=\"lwip_hook_compat.h\"")
+
+# IDF 6.1.1 already adds these paths to the compiler targets, but also claims
+# the other component's headers as its own. Keep only the target includes.
+if(target STREQUAL "esp32s3" AND "$ENV{IDF_VERSION}" STREQUAL "6.1.1")
+    idf_component_get_property(wifi_dirs esp_wifi PRIV_INCLUDE_DIRS)
+    list(REMOVE_ITEM wifi_dirs ../wpa_supplicant/src/ ../wpa_supplicant/esp_supplicant/src/)
+    idf_component_set_property(esp_wifi PRIV_INCLUDE_DIRS "${wifi_dirs}")
+
+    idf_component_get_property(wpa_dirs wpa_supplicant PRIV_INCLUDE_DIRS)
+    list(REMOVE_ITEM wpa_dirs ../esp_wifi/wifi_apps/roaming_app/include
+                              ../esp_wifi/wifi_apps/roaming_app/src
+                              ../esp_wifi/wifi_apps/include/apps_private)
+    idf_component_set_property(wpa_supplicant PRIV_INCLUDE_DIRS "${wpa_dirs}")
+endif()

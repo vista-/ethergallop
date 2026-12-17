@@ -26,9 +26,10 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.1.0
+    version: 6.1.1
 direct_dependencies:
 - espressif/w5500
-manifest_hash: 3f16e8e4a47b08429f2f82c19038ad8dd941193e82e76d1a9a5d10a042375236
+- idf
+manifest_hash: 6fa3b7bf1953101b369eb795f256db716b3b81f3ec17250a4430b7576833cb47
 target: esp32s3
 version: 3.0.0

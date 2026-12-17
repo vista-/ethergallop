@@ -1,0 +1,106 @@
+name: Release firmware
+
+on:
+  push:
+    tags: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate release tag
+        run: |
+          if [[ ! $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a version tag like v1.0.0"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run host tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler python3-protobuf zlib1g-dev
+          PATH="/usr/bin:$PATH" sh tests/run.sh
+
+  build:
+    needs: check
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - preset: default
+            directory: v067-yb
+            board: yb-v067
+          - preset: dev-ws-s3-eth
+            directory: dev-ws-s3-eth
+            board: dev-ws-s3-eth
+          - preset: dev-ws-p4-eth
+            directory: dev-ws-p4-eth
+            board: dev-ws-p4-eth
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: espressif/esp-idf-ci-action@e6f5c74232b1ccd4c97ed641f1e48553853f1fd5 # v1.2.0
+        with:
+          esp_idf_version: v6.1.1
+          # firmware_version.cmake ignores the container's global Git config.
+          # Let the preset select the chip before idf.py checks the legacy S3 sdkconfig.
+          command: >-
+            git config --system --add safe.directory "$PWD" &&
+            env -u IDF_TARGET idf.py --preset ${{ matrix.preset }} build
+      - name: Verify and stage application image
+        env:
+          BUILD_DIR: build/${{ matrix.directory }}
+          BOARD: ${{ matrix.board }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          grep -Fx "#define ETHERGALLOP_FIRMWARE_VERSION \"$GITHUB_REF_NAME\"" "$BUILD_DIR/ethergallop_version.h"
+          test -s "$BUILD_DIR/ethergallop.bin"
+          cp "$BUILD_DIR/ethergallop.bin" "ethergallop-$GITHUB_REF_NAME-$BOARD.bin"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-${{ matrix.board }}
+          path: ethergallop-${{ github.ref_name }}-${{ matrix.board }}.bin
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: firmware-*
+          merge-multiple: true
+      - name: Publish complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          assets=(ethergallop-"$tag"-{yb-v067,dev-ws-s3-eth,dev-ws-p4-eth}.bin)
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+
+          draft=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | .draft")
+          case "$draft" in
+            false) echo "Release $tag already published"; exit 0 ;;
+            true) echo "Resuming draft $tag" ;;
+            "") gh release create "$tag" --draft --verify-tag --target "$GITHUB_SHA" --title "$tag" --notes "" ;;
+            *) echo "::error::Multiple releases for $tag"; exit 1 ;;
+          esac
+          gh release upload "$tag" "${assets[@]}" --clobber
+          test "$(gh release view "$tag" --json assets --jq '.assets | length')" = "${#assets[@]}"
+          test "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" = "$GITHUB_SHA"
+          gh release edit "$tag" --draft=false

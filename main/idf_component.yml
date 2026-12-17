@@ -1,4 +1,5 @@
 dependencies:
+  idf: ">=6.1.1"
   espressif/ip101:
     version: "*"
     rules:

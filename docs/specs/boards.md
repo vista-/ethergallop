@@ -1,6 +1,8 @@
 # Board selection, firmware identity and boot
 
-Use one Ethernet interface with key `ETH_DEF`. Each build selects exactly one board. Reject unsupported targets. The locks record ESP-IDF 6.1.0.
+Use one Ethernet interface with key `ETH_DEF`. Each build selects exactly one board. Reject unsupported targets. The application requires ESP-IDF 6.1.1 or later for security fixes. Both target locks and the [release workflow](releases.md) use 6.1.1.
+
+On S3, ESP-IDF 6.1.1 registers five private include paths under the wrong component in `esp_wifi` and `wpa_supplicant`. The version-specific correction in `main/CMakeLists.txt` keeps those paths on their compiler targets while removing the duplicate ownership claims. Component validation stays enabled. Recheck both S3 presets and remove the correction when upgrading to an SDK with the upstream fix.
 
 | Preset | Reported board | Build directory under `build/` | Ethernet | Console |
 | --- | --- | --- | --- | --- |

@@ -2,6 +2,8 @@
 
 ## Select a board and flash
 
+Activate ESP-IDF **v6.1.1** to match the [release builds](docs/specs/releases.md). Earlier SDKs lack required security fixes. When switching SDK versions, start with a clean build directory for each preset.
+
 Select the board preset when building. Each preset has its own build directory and generated `sdkconfig`, so switching boards does not change another board's configuration:
 
 ```sh
