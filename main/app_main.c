@@ -6,6 +6,7 @@
 #include "route_probe.h"
 #include "diag_console.h"
 #include "esp_log.h"
+#include "esp_vfs_l2tap.h"
 #include "ethergallop_version.h"
 #if CONFIG_IDF_TARGET_ESP32S3
 #include "ble_gatt.h"
@@ -64,15 +65,19 @@ void app_main(void)
 
     startup_check(connect_start(eth_handle));
 
+    // Register the shared TAP once before either LLDP or PTP opens its filter.
+    startup_check(esp_vfs_l2tap_intf_register(NULL));
+    bool enable = true;
+    startup_check(esp_eth_ioctl(eth_handle, ETH_CMD_S_ALL_MULTICAST, &enable));
+    startup_check(esp_eth_ioctl(eth_handle, ETH_CMD_S_PROMISCUOUS, &enable));
+
 #if !CONFIG_IDF_TARGET_ESP32S3
     // LLDP is link-layer only -- it starts right away rather than
     // waiting for an IP lease.
     startup_check(lldp_start(eth_handle));
 #endif
 
-    // On-demand PTP presence check -- waits for GOT_IP itself (see
-    // ptp_probe.h). W5500 has no IEEE 1588 hardware timestamp engine,
-    // so the software clock backend is mandatory on S3, not a choice.
+    // S3 uses software timestamps on the W5500. P4 uses the EMAC clock.
 #if CONFIG_IDF_TARGET_ESP32S3
     ptp_probe_start(true);
 #else

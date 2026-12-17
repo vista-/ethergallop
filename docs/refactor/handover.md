@@ -61,7 +61,7 @@ Each section is a complete replacement. The number in the header matches the fie
 | 5 | options | Address ID and ordered, repeatable DHCP options. Present with zero entries is distinct from clear. Render bytes as hex if needed. Truncation means original length exceeds byte count. |
 | 6 | lldp | Link ID, neighbor TTL, observed text bytes including [VLAN name](../specs/report.md#lldp-vlan-name) (empty if absent) and optional PVID. Decode untrusted text with replacement for malformed UTF-8. |
 | 7 | route | Link ID, run ID and current route including all completed hops. Preserve order and MTR round. |
-| 8 | ptp | IPv4 address ID, states, master data, counters and timing estimates. Render clock IDs as 16 hex digits. Keep 64-bit nanoseconds exact, including above 2^53. Optional timing values, master, GM and announce presence replace separate validity flags. Profile is default for transportSpecific zero and unsupported otherwise. |
+| 8 | ptp | [Link ID for L2 or IPv4 address ID for UDP](../specs/report.md#ptp-observation-context), states, master data, counters and timing estimates. Render clock IDs as 16 hex digits. Keep 64-bit nanoseconds exact, including above 2^53. Optional timing values, master, GM and announce presence replace separate validity flags. Profile is default for transportSpecific zero and unsupported otherwise. |
 
 Use unsigned 32-bit IDs local to a boot. Reserve zero for no active context. Advance `linkId` on each carrier acquisition. Advance a family's `addressId` on acquisition or replacement, including reacquisition of the same address after loss. Never reuse an ID on a different link before wrap. A failed driver operation leaves `enabled` unchanged. A successful `link_set` must publish changes even when `linkUp` stays false.
 

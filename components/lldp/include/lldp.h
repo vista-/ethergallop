@@ -42,9 +42,8 @@ void lldp_set_system_name(const char *name);
  * "EtherGallop"), Port
  * Description "TEST".
  *
- * Call after the interface is up (i.e. after connect_start()) --
- * this registers its own L2 TAP file descriptors against it.
- * W5500 receive also enables promiscuous MAC mode so reserved LLDP
+ * Call after connect_start() and shared L2 TAP registration. LLDP opens
+ * its own filter. The W5500 runs in promiscuous mode so reserved LLDP
  * multicast frames reach L2 TAP; other destination MACs may be exposed
  * to the interface as well.
  * Returns an error if setup, task creation, or event registration fails.

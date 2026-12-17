@@ -302,6 +302,7 @@ typedef struct _eg_Ptp {
     char timestamp_mode[24];
     bool has_announce;
     eg_Announce announce;
+    uint32_t link_id; /* Ethernet PTP uses link_id instead of address_id. */
 } eg_Ptp;
 
 /* Report v3. Field numbers 1 through 8 must match the BLE section ID.
@@ -413,7 +414,7 @@ extern "C" {
 #define eg_Portal_init_default                   {_eg_TestState_MIN, _eg_Reason_MIN, false, _eg_Portal_Verdict_MIN}
 #define eg_Route_init_default                    {0, 0, _eg_Route_Mode_MIN, {0, {0}}, _eg_Route_AddressFamily_MIN, 0, 0, 0, 0, {eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default, eg_Hop_init_default}}
 #define eg_Hop_init_default                      {0, _eg_Hop_Status_MIN, "", 0, 0}
-#define eg_Ptp_init_default                      {0, _eg_Ptp_State_MIN, 0, 0, 0, {0, {0}}, false, {0, {0}}, false, {0, {0}}, 0, 0, 0, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, 0, "", false, eg_Announce_init_default}
+#define eg_Ptp_init_default                      {0, _eg_Ptp_State_MIN, 0, 0, 0, {0, {0}}, false, {0, {0}}, false, {0, {0}}, 0, 0, 0, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, 0, "", false, eg_Announce_init_default, 0}
 #define eg_Announce_init_default                 {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 #define eg_Section_init_zero                     {0, {eg_Connection_init_zero}}
 #define eg_Identity_init_zero                    {"", "", "", "", "", "", {0}}
@@ -432,7 +433,7 @@ extern "C" {
 #define eg_Portal_init_zero                      {_eg_TestState_MIN, _eg_Reason_MIN, false, _eg_Portal_Verdict_MIN}
 #define eg_Route_init_zero                       {0, 0, _eg_Route_Mode_MIN, {0, {0}}, _eg_Route_AddressFamily_MIN, 0, 0, 0, 0, {eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero, eg_Hop_init_zero}}
 #define eg_Hop_init_zero                         {0, _eg_Hop_Status_MIN, "", 0, 0}
-#define eg_Ptp_init_zero                         {0, _eg_Ptp_State_MIN, 0, 0, 0, {0, {0}}, false, {0, {0}}, false, {0, {0}}, 0, 0, 0, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, 0, "", false, eg_Announce_init_zero}
+#define eg_Ptp_init_zero                         {0, _eg_Ptp_State_MIN, 0, 0, 0, {0, {0}}, false, {0, {0}}, false, {0, {0}}, 0, 0, 0, 0, 0, false, 0, false, 0, false, 0, false, 0, 0, 0, 0, 0, 0, "", false, eg_Announce_init_zero, 0}
 #define eg_Announce_init_zero                    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 
 /* Field tags (for use in manual encoding/decoding) */
@@ -573,6 +574,7 @@ extern "C" {
 #define eg_Ptp_announce_count_tag                22
 #define eg_Ptp_timestamp_mode_tag                23
 #define eg_Ptp_announce_tag                      24
+#define eg_Ptp_link_id_tag                       25
 #define eg_Section_connection_tag                1
 #define eg_Section_identity_tag                  2
 #define eg_Section_ipv4_tag                      3
@@ -809,7 +811,8 @@ X(a, STATIC,   SINGULAR, UINT32,   delay_req_count,  20) \
 X(a, STATIC,   SINGULAR, UINT32,   delay_resp_count,  21) \
 X(a, STATIC,   SINGULAR, UINT32,   announce_count,   22) \
 X(a, STATIC,   SINGULAR, STRING,   timestamp_mode,   23) \
-X(a, STATIC,   OPTIONAL, MESSAGE,  announce,         24)
+X(a, STATIC,   OPTIONAL, MESSAGE,  announce,         24) \
+X(a, STATIC,   SINGULAR, UINT32,   link_id,          25)
 #define eg_Ptp_CALLBACK NULL
 #define eg_Ptp_DEFAULT NULL
 #define eg_Ptp_announce_MSGTYPE eg_Announce
@@ -886,7 +889,7 @@ extern const pb_msgdesc_t eg_Announce_msg;
 #define eg_PathMtu_size                          16
 #define eg_Portal_size                           6
 #define eg_Probes_size                           52
-#define eg_Ptp_size                              227
+#define eg_Ptp_size                              234
 #define eg_Route_size                            4638
 #define eg_Section_size                          4641
 #define eg_Tcp_size                              17

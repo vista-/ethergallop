@@ -336,9 +336,6 @@ esp_err_t lldp_start(esp_eth_handle_t eth_handle)
     err = esp_timer_start_periodic(s_expiry_timer, 1000000);
     if (err != ESP_OK) return err;
 
-    err = esp_vfs_l2tap_intf_register(NULL); // default path /dev/net/tap
-    if (err != ESP_OK) return err;
-
     s_l2tap_fd = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR);
     if (s_l2tap_fd < 0) {
         ESP_LOGE(TAG, "L2TAP open failed: %s", strerror(errno));
@@ -356,22 +353,6 @@ esp_err_t lldp_start(esp_eth_handle_t eth_handle)
         close(s_l2tap_fd);
         s_l2tap_fd = -1;
         return ESP_FAIL;
-    }
-
-    bool enable = true;
-    err = esp_eth_ioctl(eth_handle, ETH_CMD_S_ALL_MULTICAST, &enable);
-    if (err != ESP_OK) {
-        close(s_l2tap_fd);
-        s_l2tap_fd = -1;
-        return err;
-    }
-    // W5500 promiscuous mode clears MAC filtering so reserved LLDP multicast reaches L2 TAP.
-    bool promiscuous = true;
-    err = esp_eth_ioctl(eth_handle, ETH_CMD_S_PROMISCUOUS, &promiscuous);
-    if (err != ESP_OK) {
-        close(s_l2tap_fd);
-        s_l2tap_fd = -1;
-        return err;
     }
 
     if (xTaskCreate(lldp_rx_task, "lldp_rx", 4096, NULL, 5, &s_rx_task) != pdPASS) {

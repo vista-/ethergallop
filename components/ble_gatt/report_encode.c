@@ -273,6 +273,7 @@ static bool ptp(eg_Ptp *out, const ptp_probe_report_t *src)
     };
     if ((unsigned)src->state >= COUNT(states)) return false;
     out->address_id = src->address_id;
+    out->link_id = src->link_id;
     out->state = states[src->state];
     out->status_code = src->status_code;
     out->detected = src->ptp_detected;
@@ -377,7 +378,12 @@ static bool populate(eg_Section *msg, report_section_t id, const char *name)
         return route(&msg->payload.route, &path);
     case REPORT_PTP: {
         ptp_probe_report_t clock;
-        if (!ctx.ipv4_id || ptp_probe_get_report(&clock) != ESP_OK || clock.address_id != ctx.ipv4_id) break;
+        if (ptp_probe_get_report(&clock) != ESP_OK) break;
+        if (clock.link_id) {
+            if (clock.link_id != ctx.link_id) break;
+        } else if (!ctx.ipv4_id || clock.address_id != ctx.ipv4_id) {
+            break;
+        }
         return ptp(&msg->payload.ptp, &clock);
     }
     default:

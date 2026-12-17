@@ -4,6 +4,8 @@
 #include <inttypes.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netinet/in.h>
@@ -14,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_netif.h"
+#include "esp_vfs_l2tap.h"
 #include "connect.h"
 #include "diag_cmd.h"
 #include "ptp_probe.h"
@@ -21,6 +24,8 @@
 #define PTP_EVENT_PORT 319
 #define PTP_GENERAL_PORT 320
 #define PTP_GROUP "224.0.1.129"
+#define PTP_ETHERTYPE 0x88f7
+#define ETH_HEADER_SIZE 14
 #define PTP_MIN_HEADER 34
 #define PTP_SYNC 0
 #define PTP_DELAY_REQ 1
@@ -28,13 +33,16 @@
 #define PTP_DELAY_RESP 9
 #define PTP_ANNOUNCE 11
 
+enum { TAP, EVENT, GENERAL, FD_COUNT };
+
 static const char *TAG = "ptp_s3";
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static ptp_probe_report_t s_report = {.state = PTP_PROBE_LISTENING, .ptp_detected = false};
 static ptp_probe_update_cb_t s_update;
 static void *s_update_ctx;
 static TaskHandle_t s_task;
-static atomic_bool s_reconfigure;
+static const uint8_t s_ptp_multicast[6] = {0x01, 0x1b, 0x19, 0, 0, 0};
+static uint8_t s_mac[6];
 static bool s_domain_selected;
 static uint8_t s_selected_domain;
 static atomic_bool s_run_now;
@@ -53,6 +61,22 @@ static uint16_t be16(const uint8_t *p);
 static uint32_t be32(const uint8_t *p);
 static announce_candidate_t s_candidates[ANNOUNCE_CAPACITY];
 
+static bool same_master(const uint8_t *source)
+{
+    return s_report.master_valid && !memcmp(s_report.master_id, source, 8) &&
+           s_report.master_port_number == be16(source + 8);
+}
+
+static void invalidate_timing_locked(void)
+{
+    s_report.sample_valid = s_report.offset_valid = s_report.delay_valid = s_report.ptp_time_valid =
+        s_report.rate_valid = false;
+    s_report.path_delay_ns = s_report.offset_ns = 0;
+    s_anchor_us = s_anchor_ptp_ns = s_last_sync_us = 0;
+    s_have_sync = s_have_follow = s_have_delay = false;
+    s_report.state = PTP_PROBE_MASTER_OBSERVED;
+}
+
 static void update_candidates(const uint8_t *p, int64_t now)
 {
     announce_candidate_t c = {.used = true,
@@ -70,18 +94,8 @@ static void update_candidates(const uint8_t *p, int64_t now)
     memcpy(c.gm, p + 53, 8);
     c = select_announce(s_candidates, c);
     portENTER_CRITICAL(&s_lock);
-    bool master_changed = !s_report.master_valid || memcmp(s_report.master_id, c.source, 8) ||
-                          s_report.master_port_number != be16(c.source + 8) ||
-                          memcmp(s_report.gm_id, c.gm, 8);
-    if (master_changed) {
-        s_report.sample_valid = s_report.offset_valid = s_report.delay_valid = s_report.ptp_time_valid =
-            s_report.rate_valid = false;
-        s_report.path_delay_ns = s_report.offset_ns = 0;
-        s_anchor_us = s_anchor_ptp_ns = 0;
-        s_have_sync = s_have_follow = s_have_delay = false;
-        s_last_sync_us = 0;
-        s_report.state = PTP_PROBE_MASTER_OBSERVED;
-    }
+    if (!same_master(c.source) || (s_report.gm_valid && memcmp(s_report.gm_id, c.gm, 8)))
+        invalidate_timing_locked();
     s_report.master_valid = s_report.gm_valid = s_report.observed_best = s_report.announce_valid = true;
     memcpy(s_report.master_id, c.source, 8);
     s_report.master_port_number = be16(c.source + 8);
@@ -139,7 +153,13 @@ esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
     anchor_us = s_anchor_us;
     anchor_ns = s_anchor_ptp_ns;
     portEXIT_CRITICAL(&s_lock);
-    if (out->ptp_time_valid) out->local_ptp_time_ns = anchor_ns + (esp_timer_get_time() - anchor_us) * 1000;
+    if (out->ptp_time_valid) {
+        int64_t elapsed_ns = (esp_timer_get_time() - anchor_us) * 1000;
+        if (anchor_ns > INT64_MAX - elapsed_ns)
+            out->ptp_time_valid = false;
+        else
+            out->local_ptp_time_ns = anchor_ns + elapsed_ns;
+    }
     return ESP_OK;
 }
 
@@ -152,18 +172,42 @@ void ptp_probe_register_update_cb(ptp_probe_update_cb_t cb, void *ctx)
     if (cb) cb(ctx);
 }
 
-static void set_state(ptp_probe_state_t state, int32_t status)
+static void reset_observation(connect_context_t ctx, ptp_probe_state_t state, int status)
 {
+    s_last_announce_us = s_last_sync_us = s_last_rx_us = 0;
+    s_domain_selected = false;
+    s_have_sync = s_have_follow = s_have_delay = false;
+    memset(s_candidates, 0, sizeof(s_candidates));
     portENTER_CRITICAL(&s_lock);
-    bool changed = s_report.state != state || s_report.status_code != status;
-    s_report.state = state;
-    s_report.status_code = status;
+    s_anchor_us = s_anchor_ptp_ns = 0;
+    s_report = (ptp_probe_report_t){
+        .address_id = ctx.ipv4_id,
+        .link_id = ctx.ipv4_id ? 0 : ctx.link_id,
+        .state = state,
+        .status_code = status,
+        .daemon_started = true,
+        .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000),
+        .timestamp_mode = "software/receive-task",
+        .sync_count = s_report.sync_count,
+        .follow_up_count = s_report.follow_up_count,
+        .announce_count = s_report.announce_count,
+        .delay_req_count = s_report.delay_req_count,
+        .delay_resp_count = s_report.delay_resp_count,
+    };
+    memcpy(s_report.local_id, s_local_id, sizeof(s_local_id));
     portEXIT_CRITICAL(&s_lock);
-    if (changed) publish();
+    publish();
 }
 
-static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us)
+static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us, connect_context_t ctx, bool l2)
 {
+    if (l2) {
+        if (n < ETH_HEADER_SIZE || be16(p + 12) != PTP_ETHERTYPE ||
+            (memcmp(p, s_ptp_multicast, 6) && memcmp(p, s_mac, 6)) || !memcmp(p + 6, s_mac, 6))
+            return false;
+        p += ETH_HEADER_SIZE;
+        n -= ETH_HEADER_SIZE;
+    }
     if (n < PTP_MIN_HEADER || (p[1] & 0x0f) != 2) return false;
     uint16_t len = be16(p + 2);
     if (len < PTP_MIN_HEADER || len > n) return false;
@@ -171,35 +215,43 @@ static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us)
     uint8_t domain = p[4];
     uint16_t seq = be16(p + 30);
     const uint8_t *src = p + 20;
-    s_last_rx_us = rx_us;
+    if (s_domain_selected && (l2 != (s_report.link_id != 0) || domain != s_selected_domain || (p[0] >> 4)))
+        return true;
     if ((p[0] >> 4) != 0) {
-        bool active_default = s_report.ptp_detected &&
-                              (rx_us - s_last_announce_us < 5000000 || rx_us - s_last_sync_us < 5000000);
-        if (!active_default) {
-            portENTER_CRITICAL(&s_lock);
-            s_report.domain = domain;
-            s_report.transport_specific = p[0] >> 4;
-            s_report.state = PTP_PROBE_ERROR;
-            s_report.status_code = ESP_ERR_NOT_SUPPORTED;
-            s_report.sample_valid = s_report.offset_valid = s_report.delay_valid = s_report.ptp_time_valid =
-                s_report.rate_valid = false;
-            portEXIT_CRITICAL(&s_lock);
-            publish();
-        }
+        portENTER_CRITICAL(&s_lock);
+        s_report.link_id = l2 ? ctx.link_id : 0;
+        s_report.address_id = l2 ? 0 : ctx.ipv4_id;
+        s_report.domain = domain;
+        s_report.transport_specific = p[0] >> 4;
+        s_report.state = PTP_PROBE_ERROR;
+        s_report.status_code = ESP_ERR_NOT_SUPPORTED;
+        portEXIT_CRITICAL(&s_lock);
+        publish();
         return true;
     }
-    if (!s_domain_selected && ((type == PTP_SYNC && len >= 44) || (type == PTP_ANNOUNCE && len >= 64))) {
+    int64_t origin_ns = 0;
+    if (type == PTP_SYNC) {
+        if (len < 44 || (!(p[6] & 2) && !timestamp_ns(p + 34, &origin_ns))) return false;
+        if (s_report.announce_valid && !same_master(src)) return true;
+    } else if (type == PTP_ANNOUNCE) {
+        if (len < 64) return false;
+    } else if (!s_domain_selected) {
+        return true;
+    }
+    if (!s_domain_selected) {
         s_selected_domain = domain;
         s_domain_selected = true;
+        s_last_announce_us = rx_us; // Give a Sync-first master one Announce timeout.
+        portENTER_CRITICAL(&s_lock);
+        s_report.link_id = l2 ? ctx.link_id : 0;
+        s_report.address_id = l2 ? 0 : ctx.ipv4_id;
+        portEXIT_CRITICAL(&s_lock);
     }
-    if (s_domain_selected && domain != s_selected_domain) return true;
-    if (type == PTP_SYNC && len >= 44) {
-        int64_t origin_ns = 0;
-        if ((p[6] & 0x02) == 0 && !timestamp_ns(p + 34, &origin_ns)) return false;
-        if (s_report.announce_valid &&
-            (memcmp(src, s_report.master_id, 8) || be16(src + 8) != s_report.master_port_number ||
-             domain != s_report.domain))
-            return true;
+    s_last_rx_us = rx_us;
+    if (type == PTP_SYNC) {
+        portENTER_CRITICAL(&s_lock);
+        if (!same_master(src)) invalidate_timing_locked();
+        s_have_follow = false;
         s_sync_seq = seq;
         s_sync_rx_us = rx_us;
         s_have_sync = true;
@@ -211,7 +263,6 @@ static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us)
             s_follow_ns = origin_ns;
             s_have_follow = true;
         }
-        portENTER_CRITICAL(&s_lock);
         s_report.sync_count++;
         s_report.ptp_detected = true;
         s_report.master_valid = true;
@@ -231,7 +282,7 @@ static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us)
         s_report.follow_up_count++;
         portEXIT_CRITICAL(&s_lock);
         publish();
-        if (!s_have_sync || seq != s_sync_seq || domain != s_sync_domain || memcmp(src, s_sync_source, 10))
+        if (!s_have_sync || s_have_follow || seq != s_sync_seq || memcmp(src, s_sync_source, 10))
             return true;
         int64_t precise_ns;
         if (!timestamp_ns(p + 34, &precise_ns)) return false;
@@ -242,7 +293,7 @@ static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us)
         s_report.last_rx_age_ms = 0;
         portEXIT_CRITICAL(&s_lock);
         publish();
-    } else if (type == PTP_ANNOUNCE && len >= 64) {
+    } else if (type == PTP_ANNOUNCE) {
         s_last_announce_us = rx_us;
         portENTER_CRITICAL(&s_lock);
         s_report.announce_count++;
@@ -283,9 +334,10 @@ static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us)
                 }
                 int64_t new_anchor_ns = s_pending_sync_ns + delay;
                 int64_t offset = 0, delta_us = s_pending_sync_rx_us - s_anchor_us;
-                if (s_anchor_us && delta_us > 0) offset = new_anchor_ns - (s_anchor_ptp_ns + delta_us * 1000);
-                bool have_offset =
-                    s_anchor_us && delta_us >= 1000000 && offset < 1000000000LL && offset > -1000000000LL;
+                bool comparable = s_anchor_us && delta_us >= 1000000 &&
+                                  s_anchor_ptp_ns <= INT64_MAX - delta_us * 1000;
+                if (comparable) offset = new_anchor_ns - (s_anchor_ptp_ns + delta_us * 1000);
+                bool have_offset = comparable && offset < 1000000000LL && offset > -1000000000LL;
                 portENTER_CRITICAL(&s_lock);
                 s_report.path_delay_ns = delay;
                 s_report.delay_valid = s_report.sample_valid = true;
@@ -307,6 +359,47 @@ static bool parse_ptp(const uint8_t *p, size_t n, int64_t rx_us)
     return true;
 }
 
+static void close_fd(int *fd)
+{
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+
+static void close_udp(int *fds)
+{
+    close_fd(&fds[EVENT]);
+    close_fd(&fds[GENERAL]);
+}
+
+static void update_context(int *fds, connect_context_t prev, connect_context_t ctx)
+{
+    bool new_link = ctx.link_id != prev.link_id;
+    if (new_link) close_fd(&fds[TAP]);
+    close_udp(fds);
+    if (new_link || !s_domain_selected || !s_report.link_id)
+        reset_observation(ctx, PTP_PROBE_LISTENING, 0);
+}
+
+static void expire_observation(connect_context_t ctx, int64_t now)
+{
+    if (s_domain_selected && now - s_last_announce_us > 5000000)
+        reset_observation(ctx, PTP_PROBE_STALE, 0);
+}
+
+static int open_ptp_tap(void)
+{
+    int fd = open(L2TAP_VFS_DEFAULT_PATH, O_RDWR | O_NONBLOCK);
+    if (fd < 0) return -1;
+    uint16_t type = PTP_ETHERTYPE;
+    if (ioctl(fd, L2TAP_S_INTF_DEVICE, "ETH_DEF") < 0 || ioctl(fd, L2TAP_S_RCV_FILTER, &type) < 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
 static int open_ptp_socket(uint16_t port, struct in_addr local)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -315,16 +408,30 @@ static int open_ptp_socket(uint16_t port, struct in_addr local)
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
     struct sockaddr_in addr = {
         .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY)};
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
-    }
     struct ip_mreq mreq = {.imr_multiaddr.s_addr = inet_addr(PTP_GROUP), .imr_interface = local};
-    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+        int err = errno;
         close(fd);
+        errno = err;
         return -1;
     }
     return fd;
+}
+
+static int open_udp(int *fds)
+{
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
+    esp_netif_ip_info_t ip = {0};
+    if (!netif || esp_netif_get_ip_info(netif, &ip) != ESP_OK || !ip.ip.addr) return EADDRNOTAVAIL;
+    struct in_addr local = {.s_addr = ip.ip.addr};
+    fds[EVENT] = open_ptp_socket(PTP_EVENT_PORT, local);
+    if (fds[EVENT] < 0) return errno;
+    fds[GENERAL] = open_ptp_socket(PTP_GENERAL_PORT, local);
+    if (fds[GENERAL] >= 0) return 0;
+    int err = errno;
+    close_udp(fds);
+    return err;
 }
 
 static void send_delay_req(int fd)
@@ -332,11 +439,12 @@ static void send_delay_req(int fd)
     if (!s_have_sync || !s_have_follow || s_sync_seq != s_follow_seq ||
         esp_timer_get_time() - s_sync_rx_us >= 5000000)
         return;
-    uint8_t msg[44] = {0};
+    uint8_t frame[60] = {0}; // Minimum Ethernet frame without FCS.
+    uint8_t *msg = frame + ETH_HEADER_SIZE;
     msg[0] = PTP_DELAY_REQ;
     msg[1] = 2;
     msg[2] = 0;
-    msg[3] = sizeof(msg);
+    msg[3] = 44;
     msg[4] = s_report.domain;
     memcpy(msg + 20, s_local_id, 8);
     msg[28] = 0;
@@ -348,122 +456,107 @@ static void send_delay_req(int fd)
     msg[33] = 0x7f;
     struct sockaddr_in dst = {
         .sin_family = AF_INET, .sin_port = htons(PTP_EVENT_PORT), .sin_addr.s_addr = inet_addr(PTP_GROUP)};
+    memcpy(frame, s_ptp_multicast, 6);
+    memcpy(frame + 6, s_mac, 6);
+    frame[12] = PTP_ETHERTYPE >> 8;
+    frame[13] = PTP_ETHERTYPE & 0xff;
     s_delay_tx_us = esp_timer_get_time();
-    s_have_delay = true;
-    if (s_have_delay) {
-        s_pending_sync_rx_us = s_sync_rx_us;
-        s_pending_sync_ns = s_follow_ns;
-        s_pending_domain = s_sync_domain;
-        memcpy(s_pending_source, s_sync_source, 10);
+    s_have_delay = s_report.link_id ? write(fd, frame, sizeof(frame)) == sizeof(frame)
+                                    : sendto(fd, msg, 44, 0, (struct sockaddr *)&dst, sizeof(dst)) == 44;
+    if (!s_have_delay) {
+        ESP_LOGW(TAG, "Delay_Req failed: %d", errno);
+        return;
     }
-    if (sendto(fd, msg, sizeof(msg), 0, (struct sockaddr *)&dst, sizeof(dst)) == sizeof(msg)) {
-        s_pending_delay_seq = seq;
-        portENTER_CRITICAL(&s_lock);
-        s_report.delay_req_count++;
-        portEXIT_CRITICAL(&s_lock);
-        publish();
-    } else
-        s_have_delay = false;
-}
-
-static void close_ptp(int *event_fd, int *general_fd)
-{
-    if (*event_fd >= 0) close(*event_fd);
-    if (*general_fd >= 0) close(*general_fd);
-    *event_fd = *general_fd = -1;
-    s_have_sync = s_have_follow = s_have_delay = false;
+    s_pending_sync_rx_us = s_sync_rx_us;
+    s_pending_sync_ns = s_follow_ns;
+    s_pending_domain = s_sync_domain;
+    memcpy(s_pending_source, s_sync_source, 10);
+    s_pending_delay_seq = seq;
+    portENTER_CRITICAL(&s_lock);
+    s_report.delay_req_count++;
+    portEXIT_CRITICAL(&s_lock);
+    publish();
 }
 
 static void ptp_task(void *arg)
 {
-    int event_fd = -1, general_fd = -1;
-    int64_t last_req_us = 0, last_tick_us = 0;
+    int fds[FD_COUNT] = {-1, -1, -1};
+    int64_t last_req_us = 0, last_tick_us = 0, retry_us = 0;
+    connect_context_t prev = {0};
     for (;;) {
-        uint32_t address_id = connect_snapshot(NULL, NULL).ipv4_id;
-        if (atomic_exchange(&s_reconfigure, false)) close_ptp(&event_fd, &general_fd);
-        if (!address_id || s_report.address_id != address_id) {
-            close_ptp(&event_fd, &general_fd);
-            portENTER_CRITICAL(&s_lock);
-            s_report.address_id = address_id;
-            s_report.state = PTP_PROBE_LISTENING;
-            s_report.ptp_detected = false;
-            s_report.master_valid = false;
-            s_report.gm_valid = false;
-            s_report.announce_valid = false;
-            s_report.observed_best = false;
-            s_report.sample_valid = s_report.offset_valid = s_report.delay_valid = s_report.ptp_time_valid =
-                false;
-            s_report.rate_valid = false;
-            s_report.last_rx_age_ms = 0;
-            memset(s_report.master_id, 0, sizeof(s_report.master_id));
-            memset(s_report.gm_id, 0, sizeof(s_report.gm_id));
-            memset(s_report.btc_id, 0, sizeof(s_report.btc_id));
-            s_report.path_delay_ns = 0;
-            s_report.offset_ns = 0;
-            s_report.local_ptp_time_ns = 0;
-            s_anchor_us = s_anchor_ptp_ns = 0;
-            portEXIT_CRITICAL(&s_lock);
-            publish();
-            s_last_announce_us = 0;
-            s_last_sync_us = 0;
-            s_domain_selected = false;
-            s_selected_domain = 0;
-            s_have_sync = s_have_follow = s_have_delay = false;
-            memset(s_candidates, 0, sizeof(s_candidates));
-            if (!address_id) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        connect_context_t ctx = connect_snapshot(NULL, NULL);
+        if (ctx.link_id != prev.link_id || ctx.ipv4_id != prev.ipv4_id) {
+            update_context(fds, prev, ctx);
+            prev = ctx;
+            retry_us = 0;
+        }
+        if (!ctx.link_id) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
-        if (event_fd < 0) {
-            esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
-            esp_netif_ip_info_t ip = {0};
-            if (!netif || esp_netif_get_ip_info(netif, &ip) != ESP_OK || !ip.ip.addr) {
-                vTaskDelay(pdMS_TO_TICKS(250));
-                continue;
+        if ((fds[TAP] < 0 || (ctx.ipv4_id && fds[EVENT] < 0)) && esp_timer_get_time() >= retry_us) {
+            int tap_err = 0, udp_err = 0;
+            if (fds[TAP] < 0 && (fds[TAP] = open_ptp_tap()) < 0) tap_err = errno;
+            if (ctx.ipv4_id && fds[EVENT] < 0) udp_err = open_udp(fds);
+            if (tap_err || udp_err) {
+                ESP_LOGW(TAG, "PTP setup failed (tap=%d, UDP=%d)", tap_err, udp_err);
+                if (!s_domain_selected)
+                    reset_observation(ctx, PTP_PROBE_ERROR, tap_err ? tap_err : udp_err);
+                retry_us = esp_timer_get_time() + 1000000;
+            } else {
+                if (retry_us && !s_domain_selected) reset_observation(ctx, PTP_PROBE_LISTENING, 0);
+                retry_us = 0;
             }
-            event_fd = open_ptp_socket(PTP_EVENT_PORT, *(struct in_addr *)&ip.ip.addr);
-            general_fd = open_ptp_socket(PTP_GENERAL_PORT, *(struct in_addr *)&ip.ip.addr);
-            if (event_fd < 0 || general_fd < 0) {
-                int sock_err = errno;
-                close_ptp(&event_fd, &general_fd);
-                set_state(PTP_PROBE_ERROR, sock_err);
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                continue;
-            }
-            set_state(PTP_PROBE_LISTENING, 0);
-            ESP_LOGI(TAG, "joined %s on ETH_DEF UDP/319,320", PTP_GROUP);
         }
         fd_set rfds;
         FD_ZERO(&rfds);
-        FD_SET(event_fd, &rfds);
-        FD_SET(general_fd, &rfds);
-        struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
-        int maxfd = event_fd > general_fd ? event_fd : general_fd;
-        int ready = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-        if (ready < 0 && errno != EINTR) {
-            int sock_err = errno;
-            close_ptp(&event_fd, &general_fd);
-            set_state(PTP_PROBE_ERROR, sock_err);
+        int maxfd = -1;
+        for (int i = 0; i < FD_COUNT; ++i) {
+            if (fds[i] < 0) continue;
+            FD_SET(fds[i], &rfds);
+            if (fds[i] > maxfd) maxfd = fds[i];
+        }
+        if (maxfd < 0) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
             continue;
         }
-        if (ready > 0)
-            for (int i = 0; i < 2; i++) {
-                int fd = i ? general_fd : event_fd;
-                if (!FD_ISSET(fd, &rfds)) continue;
-                uint8_t packet[256];
-                ssize_t n = recv(fd, packet, sizeof(packet), 0);
-                if (n > 0)
-                    parse_ptp(packet, (size_t)n, esp_timer_get_time());
-                else if (n < 0 && errno != EINTR && errno != EAGAIN) {
-                    int sock_err = errno;
-                    close_ptp(&event_fd, &general_fd);
-                    set_state(PTP_PROBE_ERROR, sock_err);
-                    break;
+        struct timeval tv = {.tv_usec = 100000};
+        int ready = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        if (ready < 0 && errno != EINTR) {
+            int err = errno;
+            close_fd(&fds[TAP]);
+            close_udp(fds);
+            reset_observation(ctx, PTP_PROBE_ERROR, err);
+            retry_us = esp_timer_get_time() + 1000000;
+            continue;
+        }
+        connect_context_t current = connect_snapshot(NULL, NULL);
+        if (current.link_id != ctx.link_id || current.ipv4_id != ctx.ipv4_id) continue;
+        expire_observation(ctx, esp_timer_get_time());
+        if (ready > 0) {
+            for (int i = 0; i < FD_COUNT; ++i) {
+                int fd = fds[i];
+                if (fd < 0 || !FD_ISSET(fd, &rfds)) continue;
+                uint8_t packet[ETH_HEADER_SIZE + 256];
+                ssize_t n = read(fd, packet, i == TAP ? sizeof(packet) : 256);
+                if (n > 0) {
+                    parse_ptp(packet, (size_t)n, esp_timer_get_time(), ctx, i == TAP);
+                } else if (n < 0 && errno != EINTR && errno != EAGAIN) {
+                    int err = errno;
+                    if (i == TAP)
+                        close_fd(&fds[TAP]);
+                    else
+                        close_udp(fds);
+                    if (!s_domain_selected || (i == TAP) == (s_report.link_id != 0))
+                        reset_observation(ctx, PTP_PROBE_ERROR, err);
+                    retry_us = esp_timer_get_time() + 1000000;
                 }
             }
+        }
         int64_t now = esp_timer_get_time();
-        if (s_report.master_valid && s_have_sync && s_have_follow && s_sync_seq == s_follow_seq &&
-            now - s_sync_rx_us < 5000000 && now - last_req_us >= 1000000) {
-            send_delay_req(event_fd);
+        if (atomic_exchange(&s_run_now, false)) last_req_us = now - 1000000;
+        if (s_have_follow && now - last_req_us >= 1000000) {
+            send_delay_req(fds[s_report.link_id ? TAP : EVENT]);
             last_req_us = now;
         }
         if (now - last_tick_us >= 1000000) {
@@ -471,50 +564,20 @@ static void ptp_task(void *arg)
             s_report.uptime_s = (uint32_t)(now / 1000000);
             if (s_report.ptp_detected) {
                 s_report.last_rx_age_ms = (uint32_t)((now - s_last_rx_us) / 1000);
-                if (s_last_sync_us && now - s_last_sync_us > 5000000) {
-                    s_report.sample_valid = s_report.offset_valid = s_report.delay_valid =
-                        s_report.ptp_time_valid = s_report.rate_valid = false;
-                    s_report.path_delay_ns = s_report.offset_ns = 0;
-                    s_report.state = PTP_PROBE_MASTER_OBSERVED;
-                    s_anchor_us = s_anchor_ptp_ns = 0;
-                    s_have_sync = s_have_follow = s_have_delay = false;
-                }
-                if (now - s_last_announce_us > 5000000) {
-                    s_report.ptp_detected = false;
-                    s_report.master_valid = false;
-                    s_report.gm_valid = false;
-                    s_report.announce_valid = false;
-                    s_report.observed_best = false;
-                    s_report.ptp_time_valid = false;
-                    s_report.offset_valid = false;
-                    s_report.delay_valid = false;
-                    s_report.sample_valid = false;
-                    s_report.rate_valid = false;
-                    s_report.state = PTP_PROBE_STALE;
-                    memset(s_report.master_id, 0, sizeof(s_report.master_id));
-                    memset(s_report.gm_id, 0, sizeof(s_report.gm_id));
-                    memset(s_report.btc_id, 0, sizeof(s_report.btc_id));
-                    s_report.path_delay_ns = 0;
-                    s_report.offset_ns = 0;
-                    memset(s_candidates, 0, sizeof(s_candidates));
-                    s_anchor_us = s_anchor_ptp_ns = 0;
-                    s_domain_selected = false;
-                    s_selected_domain = 0;
-                }
+                if (s_last_sync_us && now - s_last_sync_us > 5000000) invalidate_timing_locked();
             }
             portEXIT_CRITICAL(&s_lock);
             publish();
             last_tick_us = now;
         }
-        if (atomic_exchange(&s_run_now, false)) last_req_us = 0;
     }
 }
 
 static void on_connect(connect_event_t event, void *ctx)
 {
-    if (event == CONNECT_EVENT_GOT_IP) s_reconfigure = true;
     if (s_task) xTaskNotifyGive(s_task);
 }
+
 static void cmd_trigger(void *ctx)
 {
     (void)ctx;
@@ -526,25 +589,13 @@ esp_err_t ptp_probe_start(bool use_software_clock)
 {
     (void)use_software_clock;
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey("ETH_DEF");
-    if (netif) {
-        uint8_t mac[6];
-        if (esp_netif_get_mac(netif, mac) == ESP_OK) {
-            s_local_id[0] = mac[0] ^ 2;
-            s_local_id[1] = mac[1];
-            s_local_id[2] = mac[2];
-            s_local_id[3] = 0xff;
-            s_local_id[4] = 0xfe;
-            s_local_id[5] = mac[3];
-            s_local_id[6] = mac[4];
-            s_local_id[7] = mac[5];
-        }
-    }
-    memcpy(s_report.local_id, s_local_id, sizeof(s_local_id));
-    s_report.hw_clock_backend = false;
-    s_report.daemon_started = true;
-    s_report.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
-    s_report.state = PTP_PROBE_LISTENING;
-    strlcpy(s_report.timestamp_mode, "software/receive-task", sizeof(s_report.timestamp_mode));
+    if (!netif || esp_netif_get_mac(netif, s_mac) != ESP_OK) return ESP_ERR_INVALID_STATE;
+    memcpy(s_local_id, s_mac, 3);
+    s_local_id[0] ^= 2;
+    s_local_id[3] = 0xff;
+    s_local_id[4] = 0xfe;
+    memcpy(s_local_id + 5, s_mac + 3, 3);
+    reset_observation((connect_context_t){0}, PTP_PROBE_LISTENING, 0);
     esp_err_t err = connect_register_event_cb(on_connect, NULL);
     if (err != ESP_OK) return err;
     if (xTaskCreate(ptp_task, "ptp_s3", 6144, NULL, 5, &s_task) != pdPASS) return ESP_ERR_NO_MEM;

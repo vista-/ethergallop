@@ -43,6 +43,8 @@ with tempfile.TemporaryDirectory() as tmp:
     sys.path.insert(0, tmp)
     import report_pb2 as pb
 
+    l2 = pb.Section.FromString(data.pop()).ptp
+    assert l2.link_id == 1 and not l2.address_id and l2.detected
     sections = [pb.Section.FromString(raw) for raw in data]
     assert len(sections) == 24
     for i, decoded in enumerate(sections):
@@ -75,6 +77,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sections[21].lldp.vlan_name == b'' and sections[21].lldp.pvid == 2
     assert sections[14].route.link_id == sections[13].lldp.link_id == 1
     clock = sections[15].ptp
+    assert clock.address_id == 11 and not clock.link_id
     assert clock.HasField('offset_ns') and clock.offset_ns == 0 and not clock.HasField('rate_ppb')
     assert clock.local_ptp_time_ns == 9007199254740993 and len(clock.local_id) == 8
     assert sections[16].connection.ipv6.prefix_length == 64

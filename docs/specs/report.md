@@ -9,6 +9,10 @@ The [proto3 schema](../../protocol/report.proto) defines field numbers and types
 - Use length-aware buffers. Compare the full encoded bytes only within the same firmware version. Reject oversized or failed encoding without replacing the cache or advancing its revision. Never allocate one maximum report per section. Network callbacks only publish state.
 - Reserve retired tags and enum numbers. Additive fields must be safe to ignore. Coordinate incompatible semantic or framing changes with a new version and matching client. Preserve the existing command, capture and OTA contracts.
 
+## PTP observation context
+
+Section 8 sets exactly one context ID. Ethernet PTP uses `Ptp.link_id` (field 25) matching the current nonzero connection link ID, including before DHCP. IPv4 PTP keeps the existing `address_id`. While listening without a selected transport, use the IPv4 ID when available and the link ID otherwise. Clear the section when its context expires. Keep link-scoped measurements across address changes. Older readers that require an IPv4 ID need updated bindings and context checks to display L2. See [PTP](ptp.md) for transport selection.
+
 ## Ethernet MAC
 
 Report v3 section 2 (Identity) includes `ethernet_mac` (field 7) alongside device name, board version and firmware version. Send the six raw octets in address order, including leading zeroes. Both S3 boards configure the Ethernet interface with `esp_read_mac(..., ESP_MAC_ETH)`. Use that same source for Identity, independent of the tester name, cable state and IP configuration. If the read fails, fail encoding and preserve the previous revision.

@@ -27,6 +27,8 @@ int esp_read_mac(uint8_t *mac, int type)
 }
 #define connected (pass != 0)
 
+static uint32_t ptp_link;
+
 connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_detail_t *ipv6)
 {
     if (lease) *lease = (connect_dhcp_detail_t){.valid = connected};
@@ -49,7 +51,7 @@ connect_context_t connect_snapshot(connect_dhcp_detail_t *lease, connect_ipv6_de
     return (connect_context_t){.enabled = true,
                                .link_id = connected,
                                .last_link_id = 1,
-                               .ipv4_id = connected ? 11 : 0,
+                               .ipv4_id = connected && !ptp_link ? 11 : 0,
                                .ipv6_id = pass == 2 ? 12 : 0};
 }
 
@@ -141,7 +143,8 @@ static void prepare_neighbor(void)
 }
 esp_err_t ptp_probe_get_report(ptp_probe_report_t *out)
 {
-    *out = (ptp_probe_report_t){.address_id = 11,
+    *out = (ptp_probe_report_t){.address_id = ptp_link ? 0 : 11,
+                                .link_id = ptp_link,
                                 .state = PTP_PROBE_ESTIMATING,
                                 .ptp_detected = true,
                                 .timestamp_mode = "software/receive-task",
@@ -218,4 +221,12 @@ int main(void)
             putchar(10);
         }
     }
+    ptp_link = 2;
+    assert(report_encode(REPORT_PTP, "", &bytes) == 2 && bytes[0] == 0x48);
+    ptp_link = 1;
+    n = report_encode(REPORT_PTP, "", &bytes);
+    assert(n > 2);
+    for (size_t i = 0; i < n; i++)
+        printf("%02x", bytes[i]);
+    putchar(10);
 }

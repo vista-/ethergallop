@@ -255,6 +255,7 @@ message Ptp {
   uint32 announce_count = 22;
   string timestamp_mode = 23;
   Announce announce = 24;
+  uint32 link_id = 25; // Ethernet PTP uses link_id instead of address_id.
 }
 
 message Announce {
