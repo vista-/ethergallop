@@ -13,8 +13,8 @@
 static const char *TAG = "netdiag/ext_ip";
 
 #define MAX_HTTP_OUTPUT_BUFFER 256
-#define EXTERNAL_API_IPV4 "http://api4.ipify.org"
-#define EXTERNAL_API_IPV6 "http://api6.ipify.org"
+#define EXTERNAL_API_IPV4 "api4.ipify.org"
+#define EXTERNAL_API_IPV6 "api6.ipify.org"
 
 typedef struct {
     char *buffer;
@@ -59,7 +59,7 @@ static esp_err_t fetch_ipv4(char *buffer, size_t buffer_size)
     };
 
     esp_http_client_config_t config = {
-        .url = EXTERNAL_API_IPV4,
+        .url = "http://" EXTERNAL_API_IPV4,
         .port = 80,
         .user_data = &response,
         .event_handler = http_event_handler,
